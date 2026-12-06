@@ -15,8 +15,6 @@ kth k (cons x xs) =
   if k == 0u64 then x
   else kth (k - 1u64) xs
 
--- Keep the full sort in the source: the compiler must derive any selection
--- algorithm from the observation at the `the` boundary.
 fn sorted_k : Uint64 -> List(Uint64) -> Uint64
 sorted_k k values = the Uint64 in kth k (sort values)
 
