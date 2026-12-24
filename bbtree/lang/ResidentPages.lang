@@ -1,0 +1,31 @@
+import Lang.Prelude
+import Lang.Prelude.Instances
+import Lang.Data.List.Core
+import Lang.Data.Maybe
+import Lang.Cli.Printf
+import OrderedPages
+import TreeCursor
+
+-- One version pairs the root page with its live entry count. The page edit
+-- reports the displaced value from the same descent that updates the page.
+data Resident(K, V) where
+  resident_root : Uint64 -> Page(K, V) -> Resident(K, V)
+end
+
+fn resident_put : Resident(K, V) -> K -> V -> Maybe(V) * Resident(K, V) given Ord(K)
+resident_put (resident_root count page) key value =
+  let (prior, updated) = page_insert page key value in
+  let size = match prior with
+    nothing -> Uint64.add count 1u64
+    just _ -> count
+  end in
+  (prior, resident_root size updated)
+
+fn resident_remove : Resident(K, V) -> K -> Maybe(V) * Resident(K, V) given Ord(K)
+resident_remove (resident_root count page) key =
+  let (prior, updated) = page_remove page key in
+  let size = match prior with
+    nothing -> count
+    just _ -> Uint64.sub count 1u64
+  end in
+  (prior, resident_root size updated)

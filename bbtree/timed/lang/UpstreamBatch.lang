@@ -1,0 +1,188 @@
+import Lang.Prelude
+import Lang.Prelude.Instances
+import Lang.Data.Maybe
+import BBTree
+import Lang.Text.MachineFormat
+
+-- The upstream generated string pools contain ASCII identifiers/versions.
+-- The language's lexicographic String order and Rust byte order coincide
+-- on that actual source carrier. This is an explicit source instance, not
+-- a compiler choice or inferred representation.
+the Ord(String) where
+  lt = String.lt
+  le = String.le
+  gt = \left right -> String.lt right left
+  ge = \left right -> String.le right left
+end
+
+-- The operation bodies follow rust/operations/single_map.rs exactly.
+-- Input order, map size, and each lookup sequence are prepared outside these
+-- bodies by the upstream deterministic generators. No map algorithm is
+-- embedded here: every update and observation uses the original Lang API.
+
+proc build_batch : List(K * Uint64) -> BBTree(K, Uint64) given Ord(K)
+build_batch entries =
+  let mut remaining = entries in
+  let mut tree : BBTree(K, Uint64) = bbtree_new in
+  while done : BBTree(K, Uint64) in true begin
+    match remaining with
+      nil -> break[done] tree
+      cons (key, value) rest -> {
+        tree := bbtree_put tree key value;
+        remaining := rest;
+        ()
+      }
+    end
+  end
+
+fn bulk_batch : List(K * Uint64) -> BBTree(K, Uint64) given Ord(K)
+bulk_batch entries = bbtree_from_sorted_entries entries
+
+proc lookup_batch : BBTree(K, Uint64) -> List(K) -> Uint64 * Uint64 given Ord(K)
+lookup_batch tree probes =
+  let mut remaining = probes in
+  let mut hits = 0u64 in
+  let mut total = 0u64 in
+  while done : Uint64 * Uint64 in true begin
+    match remaining with
+      nil -> break[done] (hits, total)
+      cons key rest -> {
+        match bbtree_get tree key with
+          nothing -> ()
+          just value -> {
+            hits := Uint64.add hits 1u64;
+            total := Uint64.add total value;
+            ()
+          }
+        end;
+        remaining := rest;
+        ()
+      }
+    end
+  end
+
+proc checksum_cursor : (K -> Uint64) -> BBTreeIter(K, Uint64) -> Uint64 -> Uint64 given Ord(K)
+checksum_cursor fingerprint source initial =
+  let mut cursor = source in
+  let mut total = initial in
+  while done : Uint64 in true begin
+    match bbtree_next cursor with
+      nothing -> break[done] total
+      just ((key, value), rest) -> {
+        total := Uint64.add total (Uint64.bit_xor (fingerprint key) value);
+        cursor := rest;
+        ()
+      }
+    end
+  end
+
+proc iterate_batch : (K -> Uint64) -> BBTree(K, Uint64) -> Uint64 -> Uint64 given Ord(K)
+iterate_batch fingerprint tree passes =
+  let mut remaining = passes in
+  let mut total = 0u64 in {
+    while Uint64.gt remaining 0u64 begin
+      total := checksum_cursor fingerprint (bbtree_iter tree) total;
+      remaining := Uint64.sub remaining 1u64;
+      ()
+    end;
+    total
+  }
+
+proc checksum_range64 : (K -> Uint64) -> BBTree(K, Uint64) -> K -> Uint64 -> Uint64 given Ord(K)
+checksum_range64 fingerprint tree start initial =
+  let mut cursor = bbtree_range tree (included_key start) unbounded_key in
+  let mut remaining = 64u64 in
+  let mut total = initial in
+  while done : Uint64 in true begin
+    if Uint64.eq remaining 0u64 then break[done] total else
+    match bbtree_next cursor with
+      nothing -> break[done] total
+      just ((key, value), rest) -> {
+        total := Uint64.add total (Uint64.bit_xor (fingerprint key) value);
+        cursor := rest;
+        remaining := Uint64.sub remaining 1u64;
+      ()
+      }
+    end
+  end
+
+proc range64_batch : (K -> Uint64) -> BBTree(K, Uint64) -> List(K) -> Uint64 given Ord(K)
+range64_batch fingerprint tree probes =
+  let mut remaining = probes in
+  let mut total = 0u64 in
+  while done : Uint64 in true begin
+    match remaining with
+      nil -> break[done] total
+      cons start rest -> {
+        total := checksum_range64 fingerprint tree start total;
+        remaining := rest;
+        ()
+      }
+    end
+  end
+
+proc remove_batch : BBTree(K, Uint64) -> List(K) -> Uint64 given Ord(K)
+remove_batch tree keys =
+  let mut current = tree in
+  let mut remaining = keys in
+  let mut removed = 0u64 in
+  while done : Uint64 in true begin
+    match remaining with
+      nil -> break[done] removed
+      cons key rest -> {
+        let (old, next) = bbtree_remove current key in {
+          match old with
+            nothing -> ()
+            just _ -> {
+              removed := Uint64.add removed 1u64;
+              ()
+            }
+          end;
+          current := next;
+          remaining := rest;
+          ()
+        }
+      }
+    end
+  end
+
+proc upsert_batch : List(K) -> BBTree(K, Uint64) given Ord(K)
+upsert_batch keys =
+  let mut remaining = keys in
+  let mut tree : BBTree(K, Uint64) = bbtree_new in
+  while done : BBTree(K, Uint64) in true begin
+    match remaining with
+      nil -> break[done] tree
+      cons key rest -> {
+        tree := bbtree_bump_count tree key;
+        remaining := rest;
+        ()
+      }
+    end
+  end
+
+proc pop_batch : (K -> Uint64) -> BBTree(K, Uint64) -> Uint64 * Uint64 given Ord(K)
+pop_batch fingerprint tree =
+  let mut current = tree in
+  let mut popped = 0u64 in
+  let mut total = 0u64 in
+  while done : Uint64 * Uint64 in true begin
+    let (entry, next) = bbtree_pop_first current in
+    match entry with
+      nothing -> break[done] (popped, total)
+      just (key, value) -> {
+        popped := Uint64.add popped 1u64;
+        total := Uint64.add total (Uint64.bit_xor (fingerprint key) value);
+        current := next;
+        ()
+      }
+    end
+  end
+
+fn word_fingerprint : Uint64 -> Uint64
+word_fingerprint key = key
+
+-- Rust String fingerprint is its UTF-8 byte extent, not Unicode scalar
+-- count. Keep the actual installed UTF-8 measure, even for non-ASCII keys.
+fn string_fingerprint : String -> Uint64
+string_fingerprint key = Uint64.from_int64 (machine_text_utf8_length key)

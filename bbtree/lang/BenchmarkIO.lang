@@ -1,0 +1,105 @@
+import Lang.Prelude
+import Lang.Prelude.Instances
+import Lang.Data.List.Core
+import Lang.Cli.Process
+import Lang.Cli.Text
+import Lang.Cli.File
+import Lang.Control.NativeSlice
+import Lang.Text.MachineParse
+import BBTreeWorkload
+
+proc fatal : String -> Void
+fatal message =
+  let _ = cli_write_line cli_stderr message in
+  cli_exit cli_process 1i64
+
+proc usage : Unit
+usage =
+  let _ = cli_write_line cli_stderr "usage: bbtree <input-directory> [hit|miss|insert|iterate|all] [iterations=1000]" in
+  absurd (cli_exit cli_process 2i64)
+
+-- Read bytes in blocks. Retain a partial word across short reads, and reject
+-- a final fragment so every returned word is a complete little-endian u64.
+proc read_word_stream : CliFileHandle -> CliIoResult(List(Uint64))
+read_word_stream input =
+  let buffer : NativeSlice(Uint8Array, Uint8) = native_slice_allocate 65536i64 in
+  let mut words : List(Uint64) = nil in
+  let mut partial = 0u64 in
+  let mut shift = 0u64 in
+  while done : CliIoResult(List(Uint64)) in true begin
+    match cli_byte_read input buffer with
+      cli_io_err error ->
+        if cli_error_is_interrupted !error then ()
+        else break[done] (cli_io_err error)
+      cli_io_ok count ->
+        if Int64.eq count 0i64 then
+          break[done] (if Uint64.eq shift 0u64 then cli_io_ok (list_reverse words)
+            else cli_io_err cli_io_unexpected_eof)
+        else let mut index = 0i64 in {
+          while Int64.lt index count begin
+            let byte = Uint64.from_uint8 (native_slice_get buffer index) in {
+              partial := Uint64.bit_or partial (Uint64.shift_left byte shift);
+              if Uint64.eq shift 56u64 then {
+                words := cons partial words;
+                partial := 0u64;
+                shift := 0u64;
+                ()
+              } else { shift := Uint64.add shift 8u64; () };
+              index := Int64.add index 1i64;
+              ()
+            }
+          end;
+          ()
+        }
+    end
+  end
+
+-- Closing the descriptor is sequenced after both exits of the read.
+proc read_words : String -> List(Uint64)
+read_words path =
+  match cli_file_open_native path "r" with
+    cli_io_err _ -> absurd (fatal (String.concat "cannot open " path))
+    cli_io_ok descriptor ->
+      let result = read_word_stream (cli_file_handle descriptor) in
+      let closed = cli_file_close_native descriptor in
+      match result with
+        cli_io_err _ -> absurd (fatal (String.concat "cannot read complete words from " path))
+        cli_io_ok words -> match closed with
+          cli_io_err _ -> absurd (fatal (String.concat "cannot close " path))
+          cli_io_ok () -> words
+        end
+      end
+  end
+
+-- The file contains insertion order. This reader prepends pairs and lets
+-- the selected workload request newest-first or chronological input.
+fn binding_words : List(Uint64) -> List(Binding) -> Maybe(List(Binding))
+binding_words nil entries = just entries
+binding_words (cons key (cons value rest)) entries =
+  binding_words rest (cons (binding key value) entries)
+binding_words _ _ = nothing
+
+proc print_result : String -> (Uint64 * Uint64) -> Unit
+print_result mode (hits, total) =
+  let line = String.concat mode (String.concat " "
+    (String.concat (integer_render integer_u64 radix_decimal hits)
+      (String.concat " " (integer_render integer_u64 radix_decimal total)))) in
+  match cli_write_line cli_stdout line with
+    cli_io_ok () -> ()
+    cli_io_err _ -> absurd (fatal "cannot write lookup result")
+  end
+
+proc read_reverse_bindings : String -> List(Binding)
+read_reverse_bindings path =
+  match binding_words (read_words path) nil with
+    nothing -> absurd (fatal "binding file must contain key/value pairs")
+    just entries -> entries
+  end
+
+proc iterations_argument : Maybe(Uint64)
+iterations_argument =
+  if Int64.lt (cli_argument_count_native ()) 4i64 then just 1000u64 else
+    match cli_argument_nth (cli_arguments !cli_process) 3i64 with
+      nothing -> nothing
+      just text -> integer_parse_digits integer_u64 radix_decimal 18446744073709551615u64 false text 0i64
+    end

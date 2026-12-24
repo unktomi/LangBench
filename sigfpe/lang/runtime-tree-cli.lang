@@ -1,0 +1,39 @@
+import Lang.Prelude
+import Lang.Cli.Process
+import DerivativeFlipDirect
+import RuntimeTreeArguments
+import RuntimeTreeDirect
+import SigfpeCli
+
+proc usage : Unit
+usage = sigfpe_usage "usage: runtime-tree (forward|flipped) PREFIX_TOKENS... [--repeat N]"
+
+fn runtime_tree_repeat : Int64 -> (CliPolynomial -> Int64) -> CliPolynomial -> Int64
+runtime_tree_repeat reps observe expression =
+  if Int64.eq reps 1i64 then observe expression
+  else sigfpe_repeat reps (\i ->
+    observe (sigfpe_mul expression
+      (sigfpe_add (sigfpe_lit 1i64) (sigfpe_mul (sigfpe_lit i) (sigfpe_var 0i64)))))
+
+proc main : Unit
+main =
+  let count = cli_argument_count_native () in
+  if Int64.lt count 3i64 then usage else
+  match cli_argument_nth (cli_arguments !cli_process) 1i64 with
+    nothing -> usage
+    just mode ->
+      if Bool.or (String.eq mode "forward") (String.eq mode "flipped") then
+        let tree_end = runtime_tree_end count in
+        match sigfpe_repetitions tree_end with
+          nothing -> usage
+          just reps ->
+            match runtime_tree_arguments tree_end with
+              nothing -> usage
+              just expression ->
+                if String.eq mode "forward" then
+                  sigfpe_print (runtime_tree_repeat reps runtime_tree_forward expression)
+                else sigfpe_print (runtime_tree_repeat reps runtime_tree_flipped expression)
+            end
+        end
+      else usage
+  end

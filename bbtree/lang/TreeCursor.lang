@@ -1,0 +1,99 @@
+import OrderedPages
+import Lang.Prelude.Instances
+import Lang.Data.Maybe
+
+data KeyBound(K) where
+  unbounded_key : KeyBound(K)
+  included_key : K -> KeyBound(K)
+  excluded_key : K -> KeyBound(K)
+end
+
+fn above_lower : KeyBound(K) -> K -> Bool given Ord(K)
+above_lower unbounded_key _ = true
+above_lower (included_key start) key = le start key
+above_lower (excluded_key start) key = lt start key
+
+fn below_upper : KeyBound(K) -> K -> Bool given Ord(K)
+below_upper unbounded_key _ = true
+below_upper (included_key stop) key = le key stop
+below_upper (excluded_key stop) key = lt key stop
+
+fn valid_bounds : KeyBound(K) -> KeyBound(K) -> Bool given Ord(K)
+valid_bounds unbounded_key _ = true
+valid_bounds _ unbounded_key = true
+valid_bounds (excluded_key start) (excluded_key stop) = lt start stop
+valid_bounds (excluded_key start) (included_key stop) = le start stop
+valid_bounds (included_key start) (included_key stop) = le start stop
+valid_bounds (included_key start) (excluded_key stop) = le start stop
+
+-- Each frame is an unvisited separator followed by its right child.
+data CursorPath(K, V) where
+  path_end : CursorPath(K, V)
+  path_frame : K -> V -> Page(K, V) -> CursorPath(K, V) -> CursorPath(K, V)
+end
+
+data BBTreeIter(K, V) where
+  tree_cursor : KeyBound(K) -> CursorPath(K, V) -> BBTreeIter(K, V)
+end
+
+fn empty_cursor : BBTreeIter(K, V)
+empty_cursor = tree_cursor unbounded_key path_end
+
+proc seek_path : Page(K, V) -> KeyBound(K) -> CursorPath(K, V) given Ord(K)
+seek_path root lo =
+  let mut node = root in
+  let mut trail : CursorPath(K, V) = path_end in
+  while done : CursorPath(K, V) in true begin
+    match page_contents node with
+      empty_layer -> break[done] trail
+      two_layer l k v r ->
+        if above_lower lo k then { trail := path_frame k v r trail; node := l; () }
+        else { node := r; () }
+      three_layer l k1 v1 mid k2 v2 r ->
+        if above_lower lo k1 then {
+          trail := path_frame k1 v1 mid (path_frame k2 v2 r trail);
+          node := l;
+          ()
+        } else if above_lower lo k2 then { trail := path_frame k2 v2 r trail; node := mid; () }
+        else { node := r; () }
+    end
+  end
+
+fn page_range : Page(K, V) -> KeyBound(K) -> KeyBound(K) -> BBTreeIter(K, V) given Ord(K)
+page_range root lo hi = tree_cursor hi (seek_path root lo)
+
+-- Every key in the right child already satisfies the lower bound.
+proc left_spine : Page(K, V) -> CursorPath(K, V) -> CursorPath(K, V)
+left_spine root pending =
+  let mut node = root in
+  let mut trail = pending in
+  while done : CursorPath(K, V) in true begin
+    match page_contents node with
+      empty_layer -> break[done] trail
+      two_layer l k v r -> { trail := path_frame k v r trail; node := l; () }
+      three_layer l k v m j w r -> {
+        trail := path_frame k v m (path_frame j w r trail); node := l; ()
+      }
+    end
+  end
+
+fn bbtree_next : BBTreeIter(K, V) -> Maybe((K * V) * BBTreeIter(K, V)) given Ord(K)
+bbtree_next (tree_cursor _ path_end) = nothing
+bbtree_next (tree_cursor hi (path_frame k v r rest)) =
+  if below_upper hi k then just ((k, v), tree_cursor hi (left_spine r rest))
+  else nothing
+
+proc checksum_all_from : BBTreeIter(Uint64, Uint64) -> Uint64 -> Uint64
+checksum_all_from source initial =
+  let mut cursor = source in
+  let mut total = initial in
+  while done : Uint64 in true begin
+    match bbtree_next cursor with
+      nothing -> break[done] total
+      just ((k, v), rest) -> {
+        total := Uint64.add total (Uint64.bit_xor k v);
+        cursor := rest;
+        ()
+      }
+    end
+  end

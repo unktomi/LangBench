@@ -1,0 +1,43 @@
+import Lang.Prelude.Instances
+import BBTreeWorkload
+import Cayley
+
+fn from_reverse_file_order : List(Binding) -> List(Binding)
+from_reverse_file_order reversed = list_reverse reversed
+
+fn iteration_file : String
+iteration_file = "/bindings.bin"
+
+proc bindings_map : List(Binding) -> BBTree(Uint64, Uint64)
+bindings_map writes =
+  let mut remaining = writes in
+  let mut tree : BBTree(Uint64, Uint64) = bbtree_new in
+  while done : BBTree(Uint64, Uint64) in true begin
+    match remaining with
+      nil -> break[done] tree
+      cons (binding key value) rest -> {
+        tree := bbtree_put tree key value;
+        remaining := rest;
+        ()
+      }
+    end
+  end
+
+fn resident_lookup : List(Binding) -> (Uint64 -> Uint64 * Uint64)
+resident_lookup entries = the (Uint64 -> Uint64 * Uint64) in
+  let query = bbtree_get (bindings_map entries) in
+  \key -> lookup_answer (query key)
+
+fn inserted_entries : List(Binding) -> Uint64 * Uint64
+inserted_entries entries = the (Uint64 * Uint64) in (bbtree_len (bindings_map entries), 0u64)
+
+fn iteration_passes : Uint64 -> BBTreeIter(Uint64, Uint64) -> Uint64 -> Uint64
+iteration_passes passes entries total =
+  if Uint64.eq passes 0u64 then total else
+    iteration_passes (Uint64.sub passes 1u64) entries
+      (checksum_all_from entries total)
+
+fn resident_iteration : List(Binding) -> (Uint64 -> Uint64)
+resident_iteration entries = the (Uint64 -> Uint64) in
+  let resident = bbtree_iter (bindings_map entries) in
+  \passes -> iteration_passes passes resident 0u64

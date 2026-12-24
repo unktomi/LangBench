@@ -1,0 +1,242 @@
+import PageStorage
+import Lang.Data.List.Core
+import Lang.Data.Maybe
+import Lang.Cli.Printf
+
+proc page_get : Page(K, V) -> K -> Maybe(V) given Ord(K)
+page_get root key =
+  let mut node = root in
+  while found : Maybe(V) in true begin
+    match page_contents node with
+      empty_layer -> break[found] nothing
+      two_layer a k v b ->
+        if lt key k then { node := a; () } else if lt k key then { node := b; () } else break[found] (just v)
+      three_layer a k v b j w c ->
+        if lt key k then { node := a; () } else if lt k key then
+          if lt key j then { node := b; () } else if lt j key then { node := c; () } else break[found] (just w)
+        else break[found] (just v)
+    end
+  end
+
+-- A subtree that splits returns its promoted binding and both new children.
+data PageGrowth(K, V) where
+  placed : Maybe(V) -> Page(K, V) -> PageGrowth(K, V)
+  promoted : Page(K, V) -> K -> V -> Page(K, V) -> PageGrowth(K, V)
+end
+
+fn grow_first_two : PageGrowth(K, V) -> K -> V -> Page(K, V) -> PageGrowth(K, V)
+grow_first_two (placed old a) k v b = placed old (two_page a k v b)
+grow_first_two (promoted x j w y) k v b = placed nothing (three_page x j w y k v b)
+
+fn grow_last_two : Page(K, V) -> K -> V -> PageGrowth(K, V) -> PageGrowth(K, V)
+grow_last_two a k v (placed old b) = placed old (two_page a k v b)
+grow_last_two a k v (promoted x j w y) = placed nothing (three_page a k v x j w y)
+
+fn grow_first_three : PageGrowth(K, V) -> K -> V -> Page(K, V) -> K -> V -> Page(K, V) -> PageGrowth(K, V)
+grow_first_three (placed old a) k v b j w c = placed old (three_page a k v b j w c)
+grow_first_three (promoted x p s y) k v b j w c = promoted (two_page x p s y) k v (two_page b j w c)
+
+fn grow_middle_three : Page(K, V) -> K -> V -> PageGrowth(K, V) -> K -> V -> Page(K, V) -> PageGrowth(K, V)
+grow_middle_three a k v (placed old b) j w c = placed old (three_page a k v b j w c)
+grow_middle_three a k v (promoted x p s y) j w c = promoted (two_page a k v x) p s (two_page y j w c)
+
+fn grow_last_three : Page(K, V) -> K -> V -> Page(K, V) -> K -> V -> PageGrowth(K, V) -> PageGrowth(K, V)
+grow_last_three a k v b j w (placed old c) = placed old (three_page a k v b j w c)
+grow_last_three a k v b j w (promoted x p s y) = promoted (two_page a k v b) j w (two_page x p s y)
+
+-- A frame owns the bindings and siblings skipped by one descent. Both
+-- insertion and deletion rebuild exactly this path back to the root.
+data PageFrame(K, V) where
+  first_two : K -> V -> Page(K, V) -> PageFrame(K, V)
+  last_two : Page(K, V) -> K -> V -> PageFrame(K, V)
+  first_three : K -> V -> Page(K, V) -> K -> V -> Page(K, V) -> PageFrame(K, V)
+  middle_three : Page(K, V) -> K -> V -> K -> V -> Page(K, V) -> PageFrame(K, V)
+  last_three : Page(K, V) -> K -> V -> Page(K, V) -> K -> V -> PageFrame(K, V)
+end
+
+type PagePath(K : Type, V : Type) = List(PageFrame(K, V))
+
+fn fill_growth : PageFrame(K, V) -> PageGrowth(K, V) -> PageGrowth(K, V)
+fill_growth (first_two k v b) child = grow_first_two child k v b
+fill_growth (last_two a k v) child = grow_last_two a k v child
+fill_growth (first_three k v b j w c) child = grow_first_three child k v b j w c
+fill_growth (middle_three a k v j w c) child = grow_middle_three a k v child j w c
+fill_growth (last_three a k v b j w) child = grow_last_three a k v b j w child
+
+proc ascend_growth : PagePath(K, V) -> PageGrowth(K, V) -> Maybe(V) * Page(K, V)
+ascend_growth path child =
+  let mut frames = path in
+  let mut growth = child in
+  while done : Maybe(V) * Page(K, V) in true begin
+    match frames with
+      nil -> match growth with
+        placed old node -> break[done] (old, node)
+        promoted a k v b -> break[done] (nothing, two_page a k v b)
+      end
+      cons frame rest -> { growth := fill_growth frame growth; frames := rest; () }
+    end
+  end
+
+-- A search for a mutation retains the sibling frames needed to publish its
+-- successor root. An ordinary point query carries only the current page.
+data EditSlot(K, V) where
+  gap_slot : EditSlot(K, V)
+  two_slot : Page(K, V) -> K -> V -> Page(K, V) -> EditSlot(K, V)
+  first_slot : Page(K, V) -> K -> V -> Page(K, V) -> K -> V -> Page(K, V) -> EditSlot(K, V)
+  last_slot : Page(K, V) -> K -> V -> Page(K, V) -> K -> V -> Page(K, V) -> EditSlot(K, V)
+end
+
+proc edit_slot : Page(K, V) -> K -> PagePath(K, V) * EditSlot(K, V) given Ord(K)
+edit_slot root key =
+  let mut node = root in
+  let mut path : PagePath(K, V) = nil in
+  while done : PagePath(K, V) * EditSlot(K, V) in true begin
+    match page_contents node with
+      empty_layer -> break[done] (path, gap_slot)
+      two_layer a k v b ->
+        if lt key k then { path := cons (first_two k v b) path; node := a; () }
+        else if lt k key then { path := cons (last_two a k v) path; node := b; () }
+        else break[done] (path, two_slot a k v b)
+      three_layer a k v b j w c ->
+        if lt key k then { path := cons (first_three k v b j w c) path; node := a; () }
+        else if lt k key then
+          if lt key j then { path := cons (middle_three a k v j w c) path; node := b; () }
+          else if lt j key then { path := cons (last_three a k v b j w) path; node := c; () }
+          else break[done] (path, last_slot a k v b j w c)
+        else break[done] (path, first_slot a k v b j w c)
+    end
+  end
+
+fn page_insert : Page(K, V) -> K -> V -> Maybe(V) * Page(K, V) given Ord(K)
+page_insert root key value =
+  let (path, slot) = edit_slot root key in
+  let growth = match slot with
+    gap_slot -> promoted vacant key value vacant
+    two_slot a k v b -> placed (just v) (two_page a k value b)
+    first_slot a k v b j w c -> placed (just v) (three_page a k value b j w c)
+    last_slot a k v b j w c -> placed (just w) (three_page a k v b j value c)
+  end in ascend_growth path growth
+
+-- A deletion returns either a page of the original height or a child one
+-- level shorter. A neighbor lends a binding if full, or merges if minimal.
+data PageHeight(K, V) where
+  same_height : Page(K, V) -> PageHeight(K, V)
+  lost_height : Page(K, V) -> PageHeight(K, V)
+end
+
+data Neighbors(K, V) where
+  merged_pages : Page(K, V) -> Neighbors(K, V)
+  divided_pages : Page(K, V) -> K -> V -> Page(K, V) -> Neighbors(K, V)
+end
+
+fn repair_left : Page(K, V) -> K -> V -> Page(K, V) -> Neighbors(K, V)
+repair_left short k v sibling = match page_contents sibling with
+  two_layer a j w b -> merged_pages (three_page short k v a j w b)
+  three_layer a j w b p s c ->
+    divided_pages (two_page short k v a) j w (two_page b p s c)
+  empty_layer -> absurd (cli_panic 1i64 "missing right sibling in B-tree")
+end
+
+fn repair_right : Page(K, V) -> K -> V -> Page(K, V) -> Neighbors(K, V)
+repair_right sibling k v short = match page_contents sibling with
+  two_layer a j w b -> merged_pages (three_page a j w b k v short)
+  three_layer a j w b p s c ->
+    divided_pages (two_page a j w b) p s (two_page c k v short)
+  empty_layer -> absurd (cli_panic 1i64 "missing left sibling in B-tree")
+end
+
+fn lift_neighbors : Neighbors(K, V) -> PageHeight(K, V)
+lift_neighbors (merged_pages node) = lost_height node
+lift_neighbors (divided_pages a k v b) = same_height (two_page a k v b)
+
+fn first_neighbors : Neighbors(K, V) -> K -> V -> Page(K, V) -> PageHeight(K, V)
+first_neighbors (merged_pages node) k v c = same_height (two_page node k v c)
+first_neighbors (divided_pages a j w b) k v c = same_height (three_page a j w b k v c)
+
+fn last_neighbors : Page(K, V) -> K -> V -> Neighbors(K, V) -> PageHeight(K, V)
+last_neighbors a k v (merged_pages node) = same_height (two_page a k v node)
+last_neighbors a k v (divided_pages b j w c) = same_height (three_page a k v b j w c)
+
+fn shrink_first_two : PageHeight(K, V) -> K -> V -> Page(K, V) -> PageHeight(K, V)
+shrink_first_two (same_height a) k v b = same_height (two_page a k v b)
+shrink_first_two (lost_height a) k v b = lift_neighbors (repair_left a k v b)
+
+fn shrink_last_two : Page(K, V) -> K -> V -> PageHeight(K, V) -> PageHeight(K, V)
+shrink_last_two a k v (same_height b) = same_height (two_page a k v b)
+shrink_last_two a k v (lost_height b) = lift_neighbors (repair_right a k v b)
+
+fn shrink_first_three : PageHeight(K, V) -> K -> V -> Page(K, V) -> K -> V -> Page(K, V) -> PageHeight(K, V)
+shrink_first_three (same_height a) k v b j w c = same_height (three_page a k v b j w c)
+shrink_first_three (lost_height a) k v b j w c = first_neighbors (repair_left a k v b) j w c
+
+fn shrink_middle_three : Page(K, V) -> K -> V -> PageHeight(K, V) -> K -> V -> Page(K, V) -> PageHeight(K, V)
+shrink_middle_three a k v (same_height b) j w c = same_height (three_page a k v b j w c)
+shrink_middle_three a k v (lost_height b) j w c = first_neighbors (repair_right a k v b) j w c
+
+fn shrink_last_three : Page(K, V) -> K -> V -> Page(K, V) -> K -> V -> PageHeight(K, V) -> PageHeight(K, V)
+shrink_last_three a k v b j w (same_height c) = same_height (three_page a k v b j w c)
+shrink_last_three a k v b j w (lost_height c) = last_neighbors a k v (repair_right b j w c)
+
+fn fill_height : PageFrame(K, V) -> PageHeight(K, V) -> PageHeight(K, V)
+fill_height (first_two k v b) child = shrink_first_two child k v b
+fill_height (last_two a k v) child = shrink_last_two a k v child
+fill_height (first_three k v b j w c) child = shrink_first_three child k v b j w c
+fill_height (middle_three a k v j w c) child = shrink_middle_three a k v child j w c
+fill_height (last_three a k v b j w) child = shrink_last_three a k v b j w child
+
+proc ascend_height : PagePath(K, V) -> PageHeight(K, V) -> PageHeight(K, V)
+ascend_height path child =
+  let mut frames = path in
+  let mut height = child in
+  while done : PageHeight(K, V) in true begin
+    match frames with
+      nil -> break[done] height
+      cons frame rest -> { height := fill_height frame height; frames := rest; () }
+    end
+  end
+
+-- First acquire the leftmost path. Its local cursor is finished before
+-- the successor leaves the leaf and the ancestors repair their heights.
+proc first_path : Page(K, V) -> PagePath(K, V)
+first_path root =
+  let mut node = root in
+  let mut path : PagePath(K, V) = nil in
+  while done : PagePath(K, V) in true begin
+    match page_contents node with
+      empty_layer -> break[done] path
+      two_layer a k v b -> { path := cons (first_two k v b) path; node := a; () }
+      three_layer a k v b j w c -> { path := cons (first_three k v b j w c) path; node := a; () }
+    end
+  end
+
+fn take_first_page : Page(K, V) -> Maybe((K * V) * PageHeight(K, V))
+take_first_page root = match first_path root with
+  nil -> nothing
+  cons (first_two k v b) rest -> just ((k, v), ascend_height rest (lost_height b))
+  cons (first_three k v b j w c) rest -> just ((k, v), ascend_height rest (same_height (two_page b j w c)))
+  _ -> absurd (cli_panic 1i64 "non-leftmost path in B-tree successor")
+end
+
+fn remove_at_slot : EditSlot(K, V) -> Maybe(V) * PageHeight(K, V)
+remove_at_slot gap_slot = (nothing, same_height vacant)
+remove_at_slot (two_slot a k v b) = (just v, match take_first_page b with
+  nothing -> lost_height a
+  just ((p, s), child) -> shrink_last_two a p s child
+end)
+remove_at_slot (first_slot a k v b j w c) = (just v, match take_first_page b with
+  nothing -> same_height (two_page a j w c)
+  just ((p, s), child) -> shrink_middle_three a p s child j w c
+end)
+remove_at_slot (last_slot a k v b j w c) = (just w, match take_first_page c with
+  nothing -> same_height (two_page a k v b)
+  just ((p, s), child) -> shrink_last_three a k v b p s child
+end)
+
+fn page_remove : Page(K, V) -> K -> Maybe(V) * Page(K, V) given Ord(K)
+page_remove root key =
+  let (path, slot) = edit_slot root key in
+  let (old, changed) = remove_at_slot slot in
+  match ascend_height path changed with
+    same_height node -> (old, node)
+    lost_height node -> (old, node)
+  end

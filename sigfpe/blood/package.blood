@@ -1,0 +1,6 @@
+Package {
+    name: "sigfpebench"
+    src: "."
+    entry: "sigfpebench.main"
+    caps: [.Env, .Stdio]
+}

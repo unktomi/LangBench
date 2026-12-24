@@ -1,0 +1,44 @@
+import Lang.Prelude
+import Lang.Data.List.Core
+
+fn byte_length : List(Uint64) -> Uint64
+byte_length nil = 0u64
+byte_length (cons _ rest) = Uint64.add 1u64 (byte_length rest)
+
+fn minimum : Uint64 -> Uint64 -> Uint64
+minimum a b = if Uint64.lt a b then a else b
+
+fn distance : List(Uint64) -> List(Uint64) -> Uint64
+distance left right =
+  match left with
+    nil -> byte_length right
+    cons x xs -> match right with
+      nil -> byte_length left
+      cons y ys ->
+        if Uint64.eq x y then distance xs ys else
+          let deleted = distance xs right in
+          let inserted = distance left ys in
+          let substituted = distance xs ys in
+          Uint64.add 1u64 (minimum deleted (minimum inserted substituted))
+    end
+  end
+
+fn word_distance : List(Uint64) -> List(Uint64) -> Uint64
+word_distance left right = the Uint64 in distance left right
+
+fn pair_distances_from : List(Uint64) -> List(List(Uint64)) -> List(List(Uint64)) -> List(Uint64)
+pair_distances_from word (cons next rest) later =
+  cons (word_distance word next) (pair_distances_from word rest later)
+pair_distances_from _ nil nil = nil
+pair_distances_from _ nil (cons first rest) = pair_distances_from first rest rest
+
+fn pair_distances : List(List(Uint64)) -> List(Uint64)
+pair_distances nil = nil
+pair_distances (cons first rest) = pair_distances_from first rest rest
+
+fn sum_distances : List(Uint64) -> Uint64 -> Uint64
+sum_distances nil total = total
+sum_distances (cons value rest) total = sum_distances rest (Uint64.add total value)
+
+fn pair_checksum : List(List(Uint64)) -> Uint64
+pair_checksum words = sum_distances (pair_distances words) 0u64

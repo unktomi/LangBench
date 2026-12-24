@@ -1,0 +1,73 @@
+import BenchmarkIO
+import Lookup
+
+proc iterate_root : BBTree(Uint64, Uint64) -> Uint64 -> Uint64
+iterate_root tree passes =
+  let mut remaining = passes in
+  let mut total = 0u64 in {
+    while Uint64.gt remaining 0u64 begin
+      total := checksum_all_from (bbtree_iter tree) total;
+      remaining := Uint64.sub remaining 1u64;
+      ()
+    end;
+    total
+  }
+
+proc lookup_file : String -> String -> Uint64 -> BBTree(Uint64, Uint64) -> Unit
+lookup_file directory mode passes tree =
+  let probes = read_words (String.concat directory (String.concat "/" (String.concat mode ".bin"))) in
+  let mut rounds = passes in let mut hits = 0u64 in let mut total = 0u64 in {
+    while Uint64.gt rounds 0u64 begin
+      let mut remaining = probes in {
+        while scanned : Unit in true begin
+          match remaining with
+            nil -> break[scanned] ()
+            cons key rest -> {
+              match bbtree_get tree key with
+                nothing -> ()
+                just v -> { hits := Uint64.add hits 1u64; total := Uint64.add total v; () }
+              end;
+              remaining := rest; ()
+            }
+          end
+        end;
+        rounds := Uint64.sub rounds 1u64; ()
+      }
+    end;
+    print_result mode (hits, total)
+  }
+
+proc run : String -> String -> Uint64 -> Unit
+run directory mode passes =
+  let writes = list_reverse (read_reverse_bindings (String.concat directory "/bindings.bin")) in
+  if String.eq mode "insert" then
+    print_result mode (repeat_action (\_ -> inserted_entries writes) passes)
+  else let tree = bindings_map writes in
+    if String.eq mode "iterate" then print_result mode (passes, iterate_root tree passes)
+    else if String.eq mode "all" then {
+      print_result "insert" (repeat_action (\_ -> inserted_entries writes) passes);
+      print_result "iterate" (passes, iterate_root tree passes);
+      lookup_file directory "hit" passes tree;
+      lookup_file directory "miss" passes tree
+    } else lookup_file directory mode passes tree
+
+proc main : Unit
+main =
+  let count = cli_argument_count_native () in
+  if Bool.or (Int64.lt count 2i64) (Int64.gt count 4i64) then usage else
+  match cli_argument_nth (cli_arguments !cli_process) 1i64 with
+    nothing -> usage
+    just directory ->
+      let selected = if Int64.eq count 2i64 then just "all"
+        else cli_argument_nth (cli_arguments !cli_process) 2i64 in
+      match selected with
+        nothing -> usage
+        just mode ->
+          if Bool.or (Bool.or (String.eq mode "all") (String.eq mode "insert"))
+            (Bool.or (String.eq mode "iterate") (Bool.or (String.eq mode "hit") (String.eq mode "miss")))
+          then match iterations_argument with
+            nothing -> usage
+            just iterations -> run directory mode iterations
+          end else usage
+      end
+  end

@@ -1,0 +1,87 @@
+import Levenshtein
+import Lang.Prelude
+import Lang.Data.List.Core
+import Lang.Cli.Process
+import Lang.Cli.File
+import Lang.Cli.Text
+import Lang.Text.MachineParse
+
+fn input_end : NativeSlice(Uint8Array, Uint8) -> Int64 -> Int64 -> Int64
+input_end bytes index size =
+  if Int64.ge index size then size else
+    if Uint8.eq (native_slice_get bytes index) 0u8 then index else
+      input_end bytes (Int64.add index 1i64) size
+
+fn finish_word : List(Uint64) -> List(List(Uint64)) -> List(List(Uint64))
+finish_word nil words = words
+finish_word word words = cons word words
+
+fn split_words : NativeSlice(Uint8Array, Uint8) -> Int64 -> List(Uint64) -> List(List(Uint64)) -> List(List(Uint64))
+split_words bytes past word words =
+  if Int64.le past 0i64 then finish_word word words else
+    let index = Int64.sub past 1i64 in
+    let byte = native_slice_get bytes index in
+    if Uint8.eq byte 10u8 then split_words bytes index nil (finish_word word words) else
+      split_words bytes index (cons (Uint64.from_uint8 byte) word) words
+
+proc read_input : CliFileHandle -> CliIoResult(NativeSlice(Uint8Array, Uint8))
+read_input file =
+  let mut bytes : NativeSlice(Uint8Array, Uint8) = native_slice_allocate 4096i64 in
+  let mut used = 0i64 in
+  while done : CliIoResult(NativeSlice(Uint8Array, Uint8)) in true begin
+    if Int64.eq used (native_slice_length bytes) then {
+      let larger : NativeSlice(Uint8Array, Uint8) = native_slice_allocate (Int64.mul used 2i64) in
+      let _ = native_slice_copy_from (native_slice_slice larger 0i64 used) bytes in
+      bytes := larger;
+      ()
+    } else ();
+    let destination = native_slice_slice bytes used (native_slice_length bytes) in
+    match cli_byte_read file destination with
+      cli_io_err error ->
+        if cli_error_is_interrupted !error then () else break[done] (cli_io_err error)
+      cli_io_ok count ->
+        if Int64.eq count 0i64 then break[done] (cli_io_ok (native_slice_slice bytes 0i64 used)) else {
+          used := Int64.add used count;
+          ()
+        }
+    end
+  end
+
+proc fail : String -> Unit
+fail message =
+  let _ = cli_write_line cli_stderr message in
+  absurd (cli_exit cli_process 1i64)
+
+proc report : NativeSlice(Uint8Array, Uint8) -> Unit
+report bytes =
+  let end_at = input_end bytes 0i64 (native_slice_length bytes) in
+  let words = split_words bytes end_at nil nil in
+  match cli_write_line cli_stdout (integer_render integer_u64 radix_decimal (pair_checksum words)) with
+    cli_io_err _ -> fail "cannot write result"
+    cli_io_ok () -> ()
+  end
+
+proc run : String -> Unit
+run path =
+  match cli_file_open_native path "r" with
+    cli_io_err _ -> fail "cannot open input"
+    cli_io_ok descriptor ->
+      let input = read_input (cli_file_handle descriptor) in
+      let closed = cli_file_close_native descriptor in
+      match input with
+        cli_io_err _ -> fail "cannot read input"
+        cli_io_ok bytes ->
+          match closed with
+            cli_io_err _ -> fail "cannot close input"
+            cli_io_ok () -> report bytes
+          end
+      end
+  end
+
+proc main : Unit
+main =
+  if Int64.ne (cli_argument_count_native ()) 2i64 then fail "usage: levenshtein INPUT_FILE" else
+  match cli_argument_nth (cli_arguments !cli_process) 1i64 with
+    nothing -> fail "missing input file"
+    just path -> run path
+  end

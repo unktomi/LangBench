@@ -1,0 +1,175 @@
+import Lang.Prelude
+import Lang.Prelude.Instances
+import Lang.Data.Maybe
+import Lang.Cli.Printf
+import Keyed
+
+data KeyBound(K) where
+  unbounded_key : KeyBound(K)
+  included_key : K -> KeyBound(K)
+  excluded_key : K -> KeyBound(K)
+end
+
+fn above_lower : KeyBound(K) -> K -> Bool given Ord(K)
+above_lower unbounded_key _ = true
+above_lower (included_key start) key = le start key
+above_lower (excluded_key start) key = lt start key
+
+fn below_upper : KeyBound(K) -> K -> Bool given Ord(K)
+below_upper unbounded_key _ = true
+below_upper (included_key stop) key = le key stop
+below_upper (excluded_key stop) key = lt key stop
+
+-- The conjunction of two lower cuts. Equal endpoints retain exclusion if
+-- either cut excludes it. No keys or values are observed to compose the cuts.
+fn intersect_lower : KeyBound(K) -> KeyBound(K) -> KeyBound(K) given Ord(K)
+intersect_lower unbounded_key right = right
+intersect_lower left unbounded_key = left
+intersect_lower (included_key left) (included_key right) =
+  if lt left right then included_key right else included_key left
+intersect_lower (included_key left) (excluded_key right) =
+  if le left right then excluded_key right else included_key left
+intersect_lower (excluded_key left) (included_key right) =
+  if lt left right then included_key right else excluded_key left
+intersect_lower (excluded_key left) (excluded_key right) =
+  if lt left right then excluded_key right else excluded_key left
+
+fn within_bounds : KeyBound(K) -> KeyBound(K) -> K -> Bool given Ord(K)
+within_bounds lower upper key = Bool.and (above_lower lower key) (below_upper upper key)
+
+fn valid_bounds : KeyBound(K) -> KeyBound(K) -> Bool given Ord(K)
+valid_bounds unbounded_key _ = true
+valid_bounds _ unbounded_key = true
+valid_bounds (excluded_key start) (excluded_key stop) = lt start stop
+valid_bounds (excluded_key start) (included_key stop) = le start stop
+valid_bounds (included_key start) (included_key stop) = le start stop
+valid_bounds (included_key start) (excluded_key stop) = le start stop
+
+fn equivalent_key : K -> K -> Bool given Ord(K)
+equivalent_key left right = Bool.and (le left right) (le right left)
+
+-- Ordered selection is additional behavior. It is not reconstructed from
+-- an opaque key function by enumerating its domain.
+codata BBTree(K : Type, V : Type) where
+  bbtree_view : BBTree(K, V) -> Keyed(K, V)
+  bbtree_seek : BBTree(K, V) -> KeyBound(K) -> Maybe(K * V)
+end
+
+fn bbtree_new : BBTree(K, V)
+bbtree_view (bbtree_new) = keyed_empty
+bbtree_seek (bbtree_new) lower = nothing
+
+fn bbtree_single : K * V -> BBTree(K, V) given Ord(K)
+bbtree_view (bbtree_single entry) = keyed_single_by equivalent_key entry
+bbtree_seek (bbtree_single (key, value)) lower =
+  if above_lower lower key then just (key, value) else nothing
+
+fn merge_first : (V -> V -> V) -> Maybe(K * V) -> Maybe(K * V) -> Maybe(K * V) given Ord(K)
+merge_first combine nothing right = right
+merge_first combine (just left) nothing = just left
+merge_first combine (just (k, v)) (just (j, w)) =
+  if lt k j then just (k, v)
+  else if lt j k then just (j, w)
+  else just (j, combine v w)
+
+-- Neither copattern is executed merely by composing a merge.
+fn bbtree_merge : (V -> V -> V) -> BBTree(K, V) -> BBTree(K, V) -> BBTree(K, V) given Ord(K)
+bbtree_view (bbtree_merge combine left right) =
+  keyed_merge combine (bbtree_view left) (bbtree_view right)
+bbtree_seek (bbtree_merge combine left right) lower =
+  merge_first combine (bbtree_seek left lower) (bbtree_seek right lower)
+
+fn bbtree_insert_with : (V -> V -> V) -> K * V -> BBTree(K, V) -> BBTree(K, V) given Ord(K)
+bbtree_insert_with combine entry source = bbtree_merge combine (bbtree_single entry) source
+
+fn bbtree_lookup : K -> BBTree(K, V) -> Maybe(V)
+bbtree_lookup key source = keyed_at (bbtree_view source) key
+
+the Trie(K, BBTree(K)) given Ord(K) where
+  trie_empty = bbtree_new
+  trie_single = bbtree_single
+  trie_lookup = bbtree_lookup
+  trie_insert = bbtree_insert_with
+  trie_merge = bbtree_merge
+end
+
+fn bbtree_get : BBTree(K, V) -> K -> Maybe(V)
+bbtree_get source key = bbtree_lookup key source
+
+fn bbtree_put : BBTree(K, V) -> K -> V -> BBTree(K, V) given Ord(K)
+bbtree_put source key value = bbtree_insert_with (\new old -> new) (key, value) source
+
+fn bbtree_insert : BBTree(K, V) -> K -> V -> Maybe(V) * BBTree(K, V) given Ord(K)
+bbtree_insert source key value = (bbtree_get source key, bbtree_put source key value)
+
+fn bbtree_erase : BBTree(K, V) -> K -> BBTree(K, V) given Ord(K)
+bbtree_view (bbtree_erase source key) = keyed_remove_by equivalent_key key (bbtree_view source)
+bbtree_seek (bbtree_erase source key) lower =
+  match bbtree_seek source lower with
+    nothing -> nothing
+    just (found, value) -> if equivalent_key key found then bbtree_seek source (excluded_key found)
+      else just (found, value)
+  end
+
+fn bbtree_remove : BBTree(K, V) -> K -> Maybe(V) * BBTree(K, V) given Ord(K)
+bbtree_remove source key = (bbtree_get source key, bbtree_erase source key)
+
+-- A range is still a store. Lookups and further restrictions compose before
+-- a consumer asks for an answer. Contradictory cuts describe an empty view.
+fn bbtree_restrict : KeyBound(K) -> KeyBound(K) -> BBTree(K, V) -> BBTree(K, V) given Ord(K)
+bbtree_view (bbtree_restrict lower upper source) =
+  keyed_restrict (within_bounds lower upper) (bbtree_view source)
+bbtree_seek (bbtree_restrict lower upper source) requested =
+  match bbtree_seek source (intersect_lower lower requested) with
+    nothing -> nothing
+    just (key, value) -> if below_upper upper key then just (key, value) else nothing
+  end
+
+codata BBTreeIter(K : Type, V : Type) where
+  bbtree_next : BBTreeIter(K, V) -> Maybe((K * V) * BBTreeIter(K, V))
+end
+
+fn bbtree_range : BBTree(K, V) -> KeyBound(K) -> KeyBound(K) -> BBTreeIter(K, V) given Ord(K)
+bbtree_range source lower upper =
+  if valid_bounds lower upper then bbtree_iter (bbtree_restrict lower upper source)
+  else match bbtree_seek source unbounded_key with
+    nothing -> bbtree_empty_iter
+    just _ -> absurd (cli_panic 1i64 "invalid BBTree range bounds")
+  end
+
+fn bbtree_empty_iter : BBTreeIter(K, V)
+bbtree_next (bbtree_empty_iter) = nothing
+
+fn bbtree_cursor : BBTree(K, V) -> KeyBound(K) -> BBTreeIter(K, V) given Ord(K)
+bbtree_next (bbtree_cursor source lower) =
+  match bbtree_seek source lower with
+    nothing -> nothing
+    just (key, value) -> just ((key, value), bbtree_cursor source (excluded_key key))
+  end
+
+fn bbtree_iter : BBTree(K, V) -> BBTreeIter(K, V) given Ord(K)
+bbtree_iter source = bbtree_cursor source unbounded_key
+
+proc bbtree_len : BBTree(K, V) -> Uint64 given Ord(K)
+bbtree_len source =
+  let mut cursor = bbtree_iter source in
+  let mut count = 0u64 in
+  while done : Uint64 in true begin
+    match bbtree_next cursor with
+      nothing -> break[done] count
+      just (_, rest) -> { count := Uint64.add count 1u64; cursor := rest; () }
+    end
+  end
+
+proc checksum_all_from : BBTreeIter(Uint64, Uint64) -> Uint64 -> Uint64
+checksum_all_from source initial =
+  let mut cursor = source in
+  let mut total = initial in
+  while done : Uint64 in true begin
+    match bbtree_next cursor with
+      nothing -> break[done] total
+      just ((key, value), rest) -> {
+        total := Uint64.add total (Uint64.bit_xor key value); cursor := rest; ()
+      }
+    end
+  end

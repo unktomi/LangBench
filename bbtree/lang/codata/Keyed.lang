@@ -1,0 +1,77 @@
+import Lang.Prelude
+import Lang.Data.Maybe
+
+-- Hinze's five operations, with the map carrier supplied by an instance.
+the Trie(K : Type, M : Type -> Type) where
+  trie_empty : forall V. M(V)
+  trie_single : forall V. K * V -> M(V)
+  trie_lookup : forall V. K -> M(V) -> Maybe(V)
+  trie_insert : forall V. (V -> V -> V) -> K * V -> M(V) -> M(V)
+  trie_merge : forall V. (V -> V -> V) -> M(V) -> M(V) -> M(V)
+end
+
+-- The key space need not be finite. Nothing is an answer at one key, not
+-- termination of the process. No support list or tree layout is exposed.
+codata Keyed(K : Type, V : Type) where
+  keyed_at : Keyed(K, V) -> K -> Maybe(V)
+end
+
+fn keyed_empty : Keyed(K, V)
+keyed_at (keyed_empty) key = nothing
+
+fn keyed_single : K * V -> Keyed(K, V) given Eq(K)
+keyed_single entry = keyed_single_by eq entry
+
+fn keyed_single_by : (K -> K -> Bool) -> K * V -> Keyed(K, V)
+keyed_at (keyed_single_by same (key, value)) requested =
+  if same key requested then just value else nothing
+
+-- A grate over the key-indexed observation family. The supplied calculation
+-- receives the caller's coordinate observation when that coordinate is read.
+fn keyed_grate : ((Keyed(K, V) -> Maybe(V)) -> Maybe(W)) -> Keyed(K, W)
+keyed_at (keyed_grate calculation) key =
+  calculation (\source -> keyed_at source key)
+
+fn combine_answers : (V -> V -> V) -> Maybe(V) -> Maybe(V) -> Maybe(V)
+combine_answers combine nothing right = right
+combine_answers combine (just left) nothing = just left
+combine_answers combine (just left) (just right) = just (combine left right)
+
+fn keyed_merge : (V -> V -> V) -> Keyed(K, V) -> Keyed(K, V) -> Keyed(K, V)
+keyed_merge combine left right =
+  keyed_grate (\observe -> combine_answers combine (observe left) (observe right))
+
+fn keyed_insert : (V -> V -> V) -> K * V -> Keyed(K, V) -> Keyed(K, V) given Eq(K)
+keyed_insert combine entry source = keyed_merge combine (keyed_single entry) source
+
+fn keyed_lookup : K -> Keyed(K, V) -> Maybe(V)
+keyed_lookup key source = keyed_at source key
+
+fn keyed_remove : K -> Keyed(K, V) -> Keyed(K, V) given Eq(K)
+keyed_remove key source = keyed_remove_by eq key source
+
+fn keyed_remove_by : (K -> K -> Bool) -> K -> Keyed(K, V) -> Keyed(K, V)
+keyed_at (keyed_remove_by same key source) requested =
+  if same key requested then nothing else keyed_at source requested
+
+fn keyed_restrict : (K -> Bool) -> Keyed(K, V) -> Keyed(K, V)
+keyed_at (keyed_restrict accepts source) requested =
+  if accepts requested then keyed_at source requested else nothing
+
+-- Pull a key observation back along a supplied key map. This does not enumerate
+-- either key space, and the function need not be injective or order preserving.
+fn keyed_reindex : (J -> K) -> Keyed(K, V) -> Keyed(J, V)
+keyed_at (keyed_reindex key_map source) requested = keyed_at source (key_map requested)
+
+-- Restriction acts on a consumer by precomposition. The consumer determines
+-- which observations of the restricted store are actually requested.
+fn keyed_within : (K -> Bool) -> (Keyed(K, V) -> A) -> Keyed(K, V) -> A
+keyed_within accepts observe source = observe (keyed_restrict accepts source)
+
+the Trie(K, Keyed(K)) given Eq(K) where
+  trie_empty = keyed_empty
+  trie_single = keyed_single
+  trie_lookup = keyed_lookup
+  trie_insert = keyed_insert
+  trie_merge = keyed_merge
+end

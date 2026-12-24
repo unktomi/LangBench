@@ -1,0 +1,18 @@
+import Lookup
+
+-- One ordered fold per pass in the source. Its composition with repetition
+-- and the runtime insertion sequence is the prover's calculation.
+fn iterate_root : BBTree(Uint64, Uint64) -> Uint64 -> Uint64
+iterate_root tree passes =
+  if Uint64.eq passes 0u64 then 0u64 else
+    Uint64.add (bbtree_checksum_all tree)
+      (iterate_root tree (Uint64.sub passes 1u64))
+
+fn observed_iteration : List(Binding) -> Uint64 -> Uint64
+observed_iteration writes passes = the Uint64 in
+  iterate_root (bindings_map writes) passes
+
+-- A resident tree is already acquired. The terminal observation composes
+-- the ordered fold with its runtime repetition count.
+fn observe_resident : BBTree(Uint64, Uint64) -> Uint64 -> Uint64
+observe_resident tree passes = the Uint64 in iterate_root tree passes

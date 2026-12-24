@@ -1,0 +1,127 @@
+import Lang.Prelude
+import Lang.Prelude.Instances
+import Lang.Cli.Clock
+import UpstreamBatch
+import BBTree
+
+proc timed_word_insert : List(Uint64 * Uint64) -> Uint64 * (Uint64)
+timed_word_insert entries =
+  let before = monotonic_clock_now_native () in
+  let result = the BBTree(Uint64, Uint64) in build_batch entries in
+  let after = monotonic_clock_now_native () in
+  (Uint64.sub after before, bbtree_len result)
+
+proc timed_word_bulk : List(Uint64 * Uint64) -> Uint64 * (Uint64)
+timed_word_bulk entries =
+  let before = monotonic_clock_now_native () in
+  let result = the BBTree(Uint64, Uint64) in bulk_batch entries in
+  let after = monotonic_clock_now_native () in
+  (Uint64.sub after before, bbtree_len result)
+
+proc timed_word_lookup : List(Uint64 * Uint64) -> List(Uint64) -> Uint64 * (Uint64 * Uint64)
+timed_word_lookup entries probes =
+  let tree = the BBTree(Uint64, Uint64) in build_batch entries in
+  let before = monotonic_clock_now_native () in
+  let result = lookup_batch tree probes in
+  let after = monotonic_clock_now_native () in
+  (Uint64.sub after before, result)
+
+proc timed_word_iterate : List(Uint64 * Uint64) -> Uint64 -> Uint64 * (Uint64)
+timed_word_iterate entries passes =
+  let tree = the BBTree(Uint64, Uint64) in build_batch entries in
+  let before = monotonic_clock_now_native () in
+  let result = iterate_batch word_fingerprint tree passes in
+  let after = monotonic_clock_now_native () in
+  (Uint64.sub after before, result)
+
+proc timed_word_range64 : List(Uint64 * Uint64) -> List(Uint64) -> Uint64 * (Uint64)
+timed_word_range64 entries probes =
+  let tree = the BBTree(Uint64, Uint64) in build_batch entries in
+  let before = monotonic_clock_now_native () in
+  let result = range64_batch word_fingerprint tree probes in
+  let after = monotonic_clock_now_native () in
+  (Uint64.sub after before, result)
+
+proc timed_word_remove : List(Uint64 * Uint64) -> List(Uint64) -> Uint64 * (Uint64)
+timed_word_remove entries keys =
+  let tree = the BBTree(Uint64, Uint64) in build_batch entries in
+  let before = monotonic_clock_now_native () in
+  let result = remove_batch tree keys in
+  let after = monotonic_clock_now_native () in
+  (Uint64.sub after before, result)
+
+proc timed_word_upsert : List(Uint64) -> Uint64 * (Uint64)
+timed_word_upsert keys =
+  let before = monotonic_clock_now_native () in
+  let result = the BBTree(Uint64, Uint64) in upsert_batch keys in
+  let after = monotonic_clock_now_native () in
+  (Uint64.sub after before, bbtree_len result)
+
+proc timed_word_pop : List(Uint64 * Uint64) -> Uint64 * (Uint64 * Uint64)
+timed_word_pop entries =
+  let tree = the BBTree(Uint64, Uint64) in build_batch entries in
+  let before = monotonic_clock_now_native () in
+  let result = pop_batch word_fingerprint tree in
+  let after = monotonic_clock_now_native () in
+  (Uint64.sub after before, result)
+
+proc timed_string_insert : List(String * Uint64) -> Uint64 * (Uint64)
+timed_string_insert entries =
+  let before = monotonic_clock_now_native () in
+  let result = the BBTree(String, Uint64) in build_batch entries in
+  let after = monotonic_clock_now_native () in
+  (Uint64.sub after before, bbtree_len result)
+
+proc timed_string_bulk : List(String * Uint64) -> Uint64 * (Uint64)
+timed_string_bulk entries =
+  let before = monotonic_clock_now_native () in
+  let result = the BBTree(String, Uint64) in bulk_batch entries in
+  let after = monotonic_clock_now_native () in
+  (Uint64.sub after before, bbtree_len result)
+
+proc timed_string_lookup : List(String * Uint64) -> List(String) -> Uint64 * (Uint64 * Uint64)
+timed_string_lookup entries probes =
+  let tree = the BBTree(String, Uint64) in build_batch entries in
+  let before = monotonic_clock_now_native () in
+  let result = lookup_batch tree probes in
+  let after = monotonic_clock_now_native () in
+  (Uint64.sub after before, result)
+
+proc timed_string_iterate : List(String * Uint64) -> Uint64 -> Uint64 * (Uint64)
+timed_string_iterate entries passes =
+  let tree = the BBTree(String, Uint64) in build_batch entries in
+  let before = monotonic_clock_now_native () in
+  let result = iterate_batch string_fingerprint tree passes in
+  let after = monotonic_clock_now_native () in
+  (Uint64.sub after before, result)
+
+proc timed_string_range64 : List(String * Uint64) -> List(String) -> Uint64 * (Uint64)
+timed_string_range64 entries probes =
+  let tree = the BBTree(String, Uint64) in build_batch entries in
+  let before = monotonic_clock_now_native () in
+  let result = range64_batch string_fingerprint tree probes in
+  let after = monotonic_clock_now_native () in
+  (Uint64.sub after before, result)
+
+proc timed_string_remove : List(String * Uint64) -> List(String) -> Uint64 * (Uint64)
+timed_string_remove entries keys =
+  let tree = the BBTree(String, Uint64) in build_batch entries in
+  let before = monotonic_clock_now_native () in
+  let result = remove_batch tree keys in
+  let after = monotonic_clock_now_native () in
+  (Uint64.sub after before, result)
+
+proc timed_string_upsert : List(String) -> Uint64 * (Uint64)
+timed_string_upsert keys =
+  let before = monotonic_clock_now_native () in
+  let result = the BBTree(String, Uint64) in upsert_batch keys in
+  let after = monotonic_clock_now_native () in
+  (Uint64.sub after before, bbtree_len result)
+
+proc timed_string_pop : List(String * Uint64) -> Uint64 * (Uint64 * Uint64)
+timed_string_pop entries =
+  let tree = the BBTree(String, Uint64) in build_batch entries in
+  let before = monotonic_clock_now_native () in
+  let result = pop_batch string_fingerprint tree in
+  let after = monotonic_clock_now_native () in
+  (Uint64.sub after before, result)

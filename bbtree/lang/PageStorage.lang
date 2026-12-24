@@ -1,0 +1,24 @@
+import Lang.Prelude
+
+-- A 2–3 B-tree. Children of each occupied page have equal height.
+codata Page(K : Type, V : Type) where
+  page_contents : Page(K, V) -> PageLayer(K, V, Page(K, V))
+end
+
+data PageLayer(K, V, Child) where
+  empty_layer : PageLayer(K, V, Child)
+  two_layer : Child -> K -> V -> Child -> PageLayer(K, V, Child)
+  three_layer : Child -> K -> V -> Child -> K -> V -> Child -> PageLayer(K, V, Child)
+end
+
+fn page_ref : PageLayer(K, V, Page(K, V)) -> Page(K, V)
+page_contents (page_ref layer) = layer
+
+fn vacant : Page(K, V)
+vacant = page_ref empty_layer
+
+fn two_page : Page(K, V) -> K -> V -> Page(K, V) -> Page(K, V)
+two_page l k v r = page_ref (two_layer l k v r)
+
+fn three_page : Page(K, V) -> K -> V -> Page(K, V) -> K -> V -> Page(K, V) -> Page(K, V)
+three_page l k v m j w r = page_ref (three_layer l k v m j w r)

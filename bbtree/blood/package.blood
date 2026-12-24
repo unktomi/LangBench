@@ -1,0 +1,6 @@
+Package {
+    name: "btreebench"
+    src: "."
+    entry: "btreebench.main"
+    caps: [.Env, .Stdio, .Fs]
+}

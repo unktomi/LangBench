@@ -1,0 +1,55 @@
+import Lang.Prelude
+import Lang.Prelude.Instances
+import Lang.Data.List.Core
+import Lang.Data.Maybe
+import Lang.Codata.FiniteMap
+
+import BBTreeWorkload
+
+fn from_reverse_file_order : List(Binding) -> List(Binding)
+from_reverse_file_order reversed = reversed
+
+fn iteration_file : String
+iteration_file = "/resident.bin"
+
+fn bindings_map : List(Binding) -> FiniteMap(Uint64, Uint64)
+bindings_map nil = finite_map_empty
+bindings_map (cons (binding key value) rest) =
+  finite_map_insert (bindings_map rest) key value
+
+fn resident_lookup : List(Binding) -> (Uint64 -> Uint64 * Uint64)
+resident_lookup entries = the (Uint64 -> Uint64 * Uint64) in
+  let table = bindings_map entries in
+  \query -> lookup_answer (finite_map_get table query)
+
+-- The iterate cell observes the entries of an already resident map.
+fn checksum_entries : List(Binding) -> Uint64 -> Uint64
+checksum_entries nil total = total
+checksum_entries (cons (binding key value) rest) total =
+  checksum_entries rest (Uint64.add total (Uint64.bit_xor key value))
+
+fn iteration_passes : Uint64 -> List(Binding) -> Uint64
+iteration_passes passes entries =
+  if Uint64.eq passes 0u64 then 0u64 else
+    Uint64.add (checksum_entries entries 0u64)
+      (iteration_passes (Uint64.sub passes 1u64) entries)
+
+fn resident_iteration : List(Binding) -> (Uint64 -> Uint64)
+resident_iteration entries = the (Uint64 -> Uint64) in
+  \passes -> iteration_passes passes entries
+
+-- Repetition consumes the additive observation of a single pass.
+fn repeat_observation : Uint64 -> Uint64 -> Uint64
+repeat_observation count observed =
+  if Uint64.eq count 0u64 then 0u64
+  else Uint64.add observed (repeat_observation (Uint64.sub count 1u64) observed)
+
+fn observed_iteration : List(Binding) -> (Uint64 -> Uint64)
+observed_iteration entries = the (Uint64 -> Uint64) in
+  \passes -> if Uint64.eq passes 0u64 then 0u64
+    else repeat_observation passes (checksum_entries entries 0u64)
+
+-- Observe the cardinality of the completed map after all insertions.
+fn inserted_entries : List(Binding) -> Uint64 * Uint64
+inserted_entries entries = the (Uint64 * Uint64) in
+  (Uint64.from_int64 (finite_map_size (bindings_map entries)), 0u64)

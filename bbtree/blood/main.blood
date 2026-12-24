@@ -1,0 +1,166 @@
+namespace btreebench
+
+
+@overflow(wrap)
+priv fn read_word(bytes: Vec<u8>, offset: u64) -> u64 {
+    let word: u64 = 0
+    for i in 0u64..8u64 {
+        word = word | (bytes[offset + i].to_u64() << (i * 8u64))
+    }
+    word
+}
+
+priv fn decode_entries(bytes: Vec<u8>) -> Vec<(u64, u64)> {
+    let entries: Vec<(u64, u64)> = Vec.new()
+    for i in 0u64..(bytes.len() / 16u64) {
+        entries.push((read_word(bytes, i * 16u64), read_word(bytes, i * 16u64 + 8u64)))
+    }
+    entries
+}
+
+priv fn decode_keys(bytes: Vec<u8>) -> Vec<u64> {
+    let keys: Vec<u64> = Vec.new()
+    for i in 0u64..(bytes.len() / 8u64) {
+        keys.push(read_word(bytes, i * 8u64))
+    }
+    keys
+}
+
+priv fn build(entries: Vec<(u64, u64)>) -> BBTree {
+    let tree: BBTree = bbtree_new()
+    for i in 0u64..entries.len() {
+        let (key, value) = entries[i]
+        bbtree_insert(mut tree,key,value)
+    }
+    tree
+}
+
+@overflow(wrap)
+priv fn lookup(tree: BBTree, probes: Vec<u64>, passes: u64) -> (u64, u64) {
+    let count: u64 = 0
+    let total: u64 = 0
+    for _ in 0u64..passes {
+        for i in 0u64..probes.len() {
+            if bbtree_get_view(tree,probes[i]) is .Some(v) {
+                count += 1u64
+                total += v
+            }
+        }
+    }
+    (count, total)
+}
+
+priv fn measure(tree: BBTree, passes: u64) -> u64 {
+    let total: u64 = 0
+    for _ in 0u64..passes {
+        bbtree_for_each(tree,|key: u64, value: u64| { total = std.u64.wrapping_add(total, key ^ value) })
+    }
+    total
+}
+
+priv fn number(text: str) -> Option<u64> {
+    if text.len() == 0 { return .None }
+    let value: u64 = 0
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return .None }
+        let d = (b - 48).to_u64()
+        if value > (18446744073709551615u64 - d) / 10u64 { return .None }
+        value = value * 10u64 + d
+    }
+    .Some(value)
+}
+
+priv fn emit(label: str, count: u64, total: u64) needs {std.sys.Stdio} fails {std.sys.IoError} {
+    std.sys.Stdio.write_out("${label} ${count} ${total}\n")?
+}
+
+priv fn report_timing(label: str, count: u64, total: u64, elapsed: u64) needs {std.sys.Stdio} fails {std.sys.IoError} {
+    std.sys.Stdio.write_out("${label} ${count} ${total} ${elapsed}\n")?
+}
+
+priv fn comparison(dir: str, mode: str, passes: u64) -> u8 needs {std.sys.Fs, std.sys.Stdio} fails {std.sys.IoError} {
+    let bytes = std.sys.Fs.read("${dir}/bindings.bin")?
+    if bytes.len() % 16u64 != 0u64 { return 2 }
+    let entries = decode_entries(bytes)
+    let tree = build(entries)
+    if mode == "all" || mode == "insert" {
+        let inserted: u64 = 0
+        for i in 0u64..passes {
+            if i == 0u64 { inserted += bbtree_len(tree) }
+            else {
+                let next_tree = build(entries)
+                inserted += bbtree_len(next_tree)
+                let _ = measure(next_tree, 1u64)
+            }
+        }
+        emit("insert", inserted, 0u64)?
+    }
+    if mode == "all" || mode == "iterate" { emit("iterate", passes, measure(tree, passes))? }
+    if mode == "all" || mode == "hit" {
+        let probes = std.sys.Fs.read("${dir}/hit.bin")?
+        if probes.len() % 8u64 != 0u64 { return 2 }
+        let (count, total) = lookup(tree, decode_keys(probes), passes)
+        emit("hit", count, total)?
+    }
+    if mode == "all" || mode == "miss" {
+        let probes = std.sys.Fs.read("${dir}/miss.bin")?
+        if probes.len() % 8u64 != 0u64 { return 2 }
+        let (count, total) = lookup(tree, decode_keys(probes), passes)
+        emit("miss", count, total)?
+    }
+    if mode != "all" && mode != "insert" && mode != "iterate" && mode != "hit" && mode != "miss" { return 2 }
+    0
+}
+
+priv fn timed(binding_path: str, mode: str, probe_path: str) -> u8 needs {std.sys.Fs, std.sys.Stdio} fails {std.sys.IoError} {
+    let raw = std.sys.Fs.read(binding_path)?
+    if raw.len() % 16u64 != 0u64 { return 2 }
+    let entries = decode_entries(raw)
+    if mode == "random_insert" || mode == "sequential_insert" || mode == "bulk_build" {
+        let probes = std.sys.Fs.read(probe_path)?
+        if probes.len() % 8u64 != 0u64 { return 2 }
+        let observed = decode_keys(probes)
+        let before = std.perf.now_ns()
+        let selected: Option<BBTree> = if mode == "bulk_build" { bbtree_bulk(entries) } else { .Some(build(entries)) }
+        let .Some(tree) = selected else { return 2u8 }
+        let elapsed = std.perf.now_ns() - before
+        let (count, total) = lookup(tree, observed, 1u64)
+        report_timing(mode, count, total, elapsed)?
+        return 0
+    }
+    let tree = build(entries)
+    if mode == "get_hit" || mode == "get_miss" {
+        let raw_probes = std.sys.Fs.read(probe_path)?
+        if raw_probes.len() % 8u64 != 0u64 { return 2 }
+        let probes = decode_keys(raw_probes)
+        let before = std.perf.now_ns()
+        let (count, total) = lookup(tree, probes, 1u64)
+        let elapsed = std.perf.now_ns() - before
+        report_timing(mode, count, total, elapsed)?
+        return 0
+    }
+    if mode == "iterate" {
+        let before = std.perf.now_ns()
+        let total = measure(tree, 1u64)
+        let elapsed = std.perf.now_ns() - before
+        report_timing(mode, bbtree_len(tree), total, elapsed)?
+        return 0
+    }
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 3 { return 2 }
+        try {
+            if args[1] == "random_insert" || args[1] == "sequential_insert" || args[1] == "bulk_build" || args[1] == "get_hit" || args[1] == "get_miss" || args[1] == "iterate" && args[2] == "-" {
+                timed(args[0], args[1], args[2])?
+            } else {
+                let .Some(passes) = number(args[2]) else { return 2 }
+                comparison(args[0], args[1], passes)?
+            }
+        } catch { std.sys.IoError { .. } => 2u8 }
+    }
+}

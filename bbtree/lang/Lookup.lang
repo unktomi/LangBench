@@ -1,0 +1,22 @@
+import Lang.Prelude.Instances
+import BBTreeWorkload
+import BBTree
+
+-- bindings.bin supplies writes in insertion order.
+proc bindings_map : List(Binding) -> BBTree(Uint64, Uint64)
+bindings_map writes =
+  let mut remaining = writes in
+  let mut root : BBTree(Uint64, Uint64) = bbtree_new in
+  while done : BBTree(Uint64, Uint64) in true begin
+    match remaining with
+      nil -> break[done] root
+      cons (binding key value) rest -> {
+        root := let (_, next) = bbtree_insert root key value in next;
+        remaining := rest;
+        ()
+      }
+    end
+  end
+
+fn inserted_entries : List(Binding) -> Uint64 * Uint64
+inserted_entries entries = the (Uint64 * Uint64) in (bbtree_len (bindings_map entries), 0u64)

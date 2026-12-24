@@ -1,0 +1,94 @@
+namespace sigfpebench
+
+// Strict observation of the original five events, followed by the result.
+@overflow(wrap)
+pub fn free_trace(a: i64, b: i64, c: i64, seed: i64) -> i64 {
+    let v = a + c
+    let result = v * b
+    let observations: [i64; 6] = [a, b, v, c, result - c, result]
+    let total = seed
+    for value in observations { total = 31 * total + value }
+    total
+}
+
+// Truncated formal-series composition by Horner convolution. Only the
+// coefficients needed for the requested fourth coefficient are stored.
+@overflow(wrap)
+pub fn series_composition(a: i64, b: i64, c: i64, d: i64) -> i64 {
+    let outer: [i64; 5] = [a, b, c, c, c]
+    let row: [i64; 5] = [0i64; 5]
+    let k: u64 = 5
+    while k > 0 {
+        k -= 1
+        let n: u64 = 5
+        // Descending update reads only the prior row's lower coefficients.
+        while n > 1 {
+            n -= 1
+            let sum = d * row[n - 1]
+            for j in 0..(n - 1) { sum += row[j] }
+            row[n] = sum
+        }
+        row[0] = outer[k]
+    }
+    row[4]
+}
+
+@overflow(wrap)
+pub fn circular_blur(a: i64, b: i64, c: i64, d: i64, focus: u64) -> i64 {
+    let bright: [i64; 4] = [a + 1, b + 1, c + 1, d + 1]
+    let numerator = bright[(focus + 3) % 4] + 2 * bright[focus] + bright[(focus + 1) % 4]
+    let doubled = 2 * numerator
+    doubled * doubled
+}
+
+// Observe the same entry of the sum of two rank-one tensors.
+@overflow(wrap)
+pub fn weighted_dictionary(a: i64, b: i64, c: i64, d: i64, key: u64, value: u64) -> i64 {
+    let first_key: [i64; 2] = [a, b]
+    let first_value: [i64; 2] = [c, d]
+    let second_key: [i64; 2] = [1, d]
+    let second_value: [i64; 2] = [b, -1]
+    first_key[key] * first_value[value] + second_key[key] * second_value[value]
+}
+
+@overflow(wrap)
+pub fn flag_flow(a: i64, b: i64, adjustment: i64, initial: i64, replacement: i64, coordinate: i64) -> i64 {
+    let flag = initial != 0
+    let chosen = if flag { b } else { a }
+    flag = !flag
+    let value = if flag { chosen * adjustment } else { chosen + adjustment }
+    if flag { flag = replacement != 0 }
+    if coordinate == 0 { value } else if flag { 1 } else { 0 }
+}
+
+@overflow(wrap)
+pub fn running_totals(initial: i64, first: i64, increment: i64, position: i64) -> i64 {
+    let balance = initial
+    let transaction = first
+    let p: i64 = 0
+    while p < position {
+        balance += transaction
+        transaction += increment
+        p += 1
+    }
+    balance
+}
+
+priv fn min_word(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+
+// Two-state minimum path dynamic program; each step retains the same
+// transition and observation costs as the original weather path enumeration.
+@overflow(wrap)
+pub fn weather_paths(rr: i64, rs: i64, sr: i64, ss: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
+    let rainy: i64 = 0
+    let sunny = a
+    let wet: [i64; 3] = [b, d, 0]
+    let dry: [i64; 3] = [c, 0, 0]
+    for j in 0..3u64 {
+        let next_rainy = min_word(rainy + rr, sunny + sr) + wet[j]
+        let next_sunny = min_word(rainy + rs, sunny + ss) + dry[j]
+        rainy = next_rainy
+        sunny = next_sunny
+    }
+    min_word(rainy, sunny)
+}

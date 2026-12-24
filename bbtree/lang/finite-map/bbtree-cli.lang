@@ -1,0 +1,50 @@
+import BenchmarkIO
+import Lookup
+
+proc read_bindings : String -> List(Binding)
+read_bindings path = from_reverse_file_order (read_reverse_bindings path)
+
+proc run_case : String -> String -> Uint64 -> (Uint64 -> Uint64 * Uint64) -> Unit
+run_case directory mode iterations lookup =
+  let path = String.concat directory (String.concat "/" (String.concat mode ".bin")) in
+  let probes = read_words path in
+  let observe = resident_batch probes in
+  print_result mode (repeat_action (\_ -> observe lookup) iterations)
+
+proc run : String -> String -> Uint64 -> Unit
+run directory mode iterations =
+  if String.eq mode "iterate" then
+    let entries = read_bindings (String.concat directory iteration_file) in
+    print_result mode (iterations, resident_iteration entries iterations)
+  else let entries = read_bindings (String.concat directory "/bindings.bin") in
+    if String.eq mode "insert" then
+      print_result mode (repeat_action (\_ -> inserted_entries entries) iterations)
+    else let lookup = resident_lookup entries in
+      if String.eq mode "all" then
+        let _ = print_result "insert" (repeat_action (\_ -> inserted_entries entries) iterations) in
+        let resident = read_bindings (String.concat directory iteration_file) in
+        let _ = print_result "iterate" (iterations, resident_iteration resident iterations) in
+        let _ = run_case directory "hit" iterations lookup in
+        run_case directory "miss" iterations lookup
+      else run_case directory mode iterations lookup
+
+proc main : Unit
+main =
+  let count = cli_argument_count_native () in
+  if Bool.or (Int64.lt count 2i64) (Int64.gt count 4i64) then usage else
+  match cli_argument_nth (cli_arguments !cli_process) 1i64 with
+    nothing -> usage
+    just directory ->
+      let selected = if Int64.eq count 2i64 then just "all"
+        else cli_argument_nth (cli_arguments !cli_process) 2i64 in
+      match selected with
+        nothing -> usage
+        just mode ->
+          if Bool.or (Bool.or (String.eq mode "all") (String.eq mode "insert"))
+            (Bool.or (String.eq mode "iterate") (Bool.or (String.eq mode "hit") (String.eq mode "miss")))
+          then match iterations_argument with
+            nothing -> usage
+            just iterations -> run directory mode iterations
+          end else usage
+      end
+  end

@@ -1,0 +1,162 @@
+-- Fresh source challenge: affine-gap cost AND optimal edit-path multiplicity.
+--
+-- Every token and all four scoring parameters are supplied at runtime.
+-- No input generator, memo table, DP schedule, or efficient algorithm is given
+-- to the Lang compiler. Both result components remain observable.
+--
+-- CLI: MATCH MISMATCH OPEN EXTEND SPLIT [TOKEN ...]
+-- The first SPLIT tokens form the left sequence; the rest form the right.
+-- Each sequence has at most 4096 tokens; each cost is at most 1000000.
+-- Tokens are arbitrary Uint64 values, compared for exact equality.
+
+import Lang.Prelude
+import Lang.Data.List.Core
+import Lang.Cli.Process
+import Lang.Cli.Text
+import Lang.Text.MachineParse
+import Lang.Text.MachineFormat
+
+data Optimum where
+  optimum : Uint64 -> Uint64 -> Optimum
+end
+
+fn pay : Uint64 -> Optimum -> Optimum
+pay toll (optimum cost ways) = optimum (Uint64.add toll cost) ways
+
+-- Alternatives denote disjoint sets of operation strings. Count every
+-- minimum-cost path, including ties, modulo 1000000007.
+fn best : Optimum -> Optimum -> Optimum
+best (optimum cost_a ways_a) (optimum cost_b ways_b) =
+  if Uint64.gt cost_a cost_b then optimum cost_b ways_b
+  else if Uint64.gt cost_b cost_a then optimum cost_a ways_a
+  else optimum cost_a
+    (Uint64.rem (Uint64.add ways_a ways_b) 1000000007u64)
+
+-- previous: 0 = paired or start, 1 = deleted left token, 2 = inserted right.
+-- A pair consumes both heads and resets the state to 0.
+-- Repeating the same gap direction costs extension; otherwise it costs opening.
+-- Switching directly between gap directions is allowed and opens a new gap.
+fn solve : Uint64 -> Uint64 -> Uint64 -> Uint64 -> Uint64 -> List(Uint64) -> List(Uint64) -> Optimum
+solve previous equal_cost different_cost opening extension left right =
+  match left with
+    nil -> match right with
+      nil -> optimum 0u64 1u64
+      cons y ys ->
+        pay (if Uint64.eq previous 2u64 then extension else opening)
+          (solve 2u64 equal_cost different_cost opening extension nil ys)
+    end
+    cons x xs -> match right with
+      nil ->
+        pay (if Uint64.eq previous 1u64 then extension else opening)
+          (solve 1u64 equal_cost different_cost opening extension xs nil)
+      cons y ys ->
+        let paired = pay
+          (if Uint64.eq x y then equal_cost else different_cost)
+          (solve 0u64 equal_cost different_cost opening extension xs ys) in
+        let deleted = pay
+          (if Uint64.eq previous 1u64 then extension else opening)
+          (solve 1u64 equal_cost different_cost opening extension xs right) in
+        let inserted = pay
+          (if Uint64.eq previous 2u64 then extension else opening)
+          (solve 2u64 equal_cost different_cost opening extension left ys) in
+        best paired (best deleted inserted)
+    end
+  end
+
+-- Injective encoding preserves BOTH observations behind the established
+-- scalar `the` boundary. A path has <=8192 steps and costs <=8192000000.
+-- cost*1000000007 + ways therefore fits in Uint64, with ways<1000000007.
+fn encode : Optimum -> Uint64
+encode (optimum cost ways) =
+  Uint64.add (Uint64.mul cost 1000000007u64) ways
+
+fn benchmark : Uint64 -> Uint64 -> Uint64 -> Uint64 -> List(Uint64) -> List(Uint64) -> Uint64
+benchmark equal_cost different_cost opening extension left right =
+  the Uint64 in encode
+    (solve 0u64 equal_cost different_cost opening extension left right)
+
+-- All parsing and sequence preparation are outside the observation boundary.
+fn take_words : Uint64 -> List(Uint64) -> List(Uint64)
+take_words count nil = nil
+take_words count (cons value rest) =
+  if Uint64.eq count 0u64 then nil
+  else cons value (take_words (Uint64.sub count 1u64) rest)
+
+fn drop_words : Uint64 -> List(Uint64) -> List(Uint64)
+drop_words count nil = nil
+drop_words count (cons value rest) =
+  if Uint64.eq count 0u64 then cons value rest
+  else drop_words (Uint64.sub count 1u64) rest
+
+proc argument : Int64 -> Maybe(Uint64)
+argument index =
+  match cli_argument_nth (cli_arguments !cli_process) index with
+    nothing -> nothing
+    just text -> integer_parse_digits integer_u64 radix_decimal
+      18446744073709551615u64 false text 0i64
+  end
+
+-- Read backwards while prepending, preserving the user's sequence order.
+proc read_words : Int64 -> Int64 -> List(Uint64) -> Maybe(List(Uint64))
+read_words count start rest =
+  if Int64.le count 0i64 then just rest
+  else match argument (Int64.add start (Int64.sub count 1i64)) with
+    nothing -> nothing
+    just value -> read_words (Int64.sub count 1i64) start (cons value rest)
+  end
+
+proc usage : Unit
+usage =
+  let _ = cli_write_line cli_stderr
+    "usage: affine-gap-count MATCH MISMATCH OPEN EXTEND SPLIT [TOKEN ...]; costs 0..1000000; each sequence length 0..4096; unsigned decimal tokens" in
+  absurd (cli_exit cli_process 2i64)
+
+proc print_answer : Uint64 -> Unit
+print_answer packed =
+  let cost = Uint64.div packed 1000000007u64 in
+  let ways = Uint64.rem packed 1000000007u64 in
+  let text = String.concat
+    (integer_render integer_u64 radix_decimal cost)
+    (String.concat " " (integer_render integer_u64 radix_decimal ways)) in
+  let _ = cli_write_line cli_stdout text in ()
+
+proc run : Uint64 -> Uint64 -> Uint64 -> Uint64 -> Uint64 -> Unit
+run equal_cost different_cost opening extension split =
+  if Uint64.gt equal_cost 1000000u64 then usage
+  else if Uint64.gt different_cost 1000000u64 then usage
+  else if Uint64.gt opening 1000000u64 then usage
+  else if Uint64.gt extension 1000000u64 then usage
+  else if Uint64.gt split 4096u64 then usage
+  else
+    let count = Int64.sub (cli_argument_count_native ()) 6i64 in
+    let total = Uint64.from_int64 count in
+    if Uint64.gt split total then usage
+    else if Uint64.gt (Uint64.sub total split) 4096u64 then usage
+    else match read_words count 6i64 nil with
+      nothing -> usage
+      just values -> print_answer (benchmark
+        equal_cost different_cost opening extension
+        (take_words split values) (drop_words split values))
+    end
+
+proc main : Unit
+main =
+  let count = cli_argument_count_native () in
+  if Int64.lt count 6i64 then usage
+  else if Int64.gt count 8198i64 then usage
+  else match argument 1i64 with
+    nothing -> usage
+    just equal_cost -> match argument 2i64 with
+      nothing -> usage
+      just different_cost -> match argument 3i64 with
+        nothing -> usage
+        just opening -> match argument 4i64 with
+          nothing -> usage
+          just extension -> match argument 5i64 with
+            nothing -> usage
+            just split -> run equal_cost different_cost opening extension split
+          end
+        end
+      end
+    end
+  end

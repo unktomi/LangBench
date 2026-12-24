@@ -1,0 +1,199 @@
+import ResidentPages
+
+-- Writes extend a journal on a resident root. Its two observations are
+-- independent: another append takes the journal, reads demand the shared
+-- root produced by applying the journal in chronological order.
+data TreeEdit(K, V) where
+  write_binding : K -> V -> TreeEdit(K, V)
+  erase_binding : K -> TreeEdit(K, V)
+end
+
+-- Each version retains a shared tail. Appending a write acquires one
+-- reference even when an earlier version still owns that same history.
+codata Journal(K : Type, V : Type) where
+  journal_layer : Journal(K, V) -> JournalLayer(K, V)
+end
+
+data JournalLayer(K, V) where
+  journal_empty : JournalLayer(K, V)
+  journal_entry : TreeEdit(K, V) -> Journal(K, V) -> JournalLayer(K, V)
+end
+
+fn log_page : JournalLayer(K, V) -> Journal(K, V)
+journal_layer (log_page layer) = layer
+
+proc chronological_edits : Journal(K, V) -> List(TreeEdit(K, V))
+chronological_edits latest =
+  let mut cursor = latest in
+  let mut edits : List(TreeEdit(K, V)) = nil in
+  while done : List(TreeEdit(K, V)) in true begin
+    match journal_layer cursor with
+      journal_empty -> break[done] edits
+      journal_entry edit previous -> { edits := cons edit edits; cursor := previous; () }
+    end
+  end
+type Batch(K : Type, V : Type) = Resident(K, V) * Journal(K, V)
+
+fn apply_edit : TreeEdit(K, V) -> Resident(K, V) -> Resident(K, V) given Ord(K)
+apply_edit (write_binding k v) root = let (_, next) = resident_put root k v in next
+apply_edit (erase_binding k) root = let (_, next) = resident_remove root k in next
+
+proc apply_journal : Resident(K, V) -> Journal(K, V) -> Resident(K, V) given Ord(K)
+apply_journal base pending =
+  let mut root = base in
+  let mut edits = chronological_edits pending in
+  while done : Resident(K, V) in true begin
+    match edits with
+      nil -> break[done] root
+      cons edit rest -> { root := apply_edit edit root; edits := rest; () }
+    end
+  end
+
+data VersionAccess where
+  extend_journal : VersionAccess
+  commit_journal : VersionAccess
+end
+
+codata BBTree(K : Type, V : Type) where
+  tree_version : BBTree(K, V) -> VersionAccess -> Batch(K, V)
+end
+
+fn resident_map : Resident(K, V) -> BBTree(K, V)
+tree_version (resident_map root) _ = (root, log_page journal_empty)
+
+fn version_handle : (VersionAccess -> Batch(K, V)) -> BBTree(K, V)
+tree_version (version_handle access) demand = access demand
+
+-- Publishing replaces this version's pending edits with their successor
+-- root. A later append can extend the committed version with an empty WAL.
+proc queued_map : Resident(K, V) -> Journal(K, V) -> BBTree(K, V) given Ord(K)
+queued_map base pending =
+  let mut state : Batch(K, V) = (base, pending) in
+  version_handle (\access -> match access with
+    extend_journal -> state
+    commit_journal ->
+      let (root, edits) = state in
+      match journal_layer edits with
+        journal_empty -> state
+        journal_entry _ _ -> { state := (apply_journal root edits, log_page journal_empty); state }
+      end
+  end)
+
+fn bbtree_resident : BBTree(K, V) -> Resident(K, V)
+bbtree_resident tree = let (root, _) = tree_version tree commit_journal in root
+
+fn bbtree_new : BBTree(K, V)
+bbtree_new = resident_map (resident_root 0u64 vacant)
+
+fn bbtree_put : BBTree(K, V) -> K -> V -> BBTree(K, V) given Ord(K)
+bbtree_put tree key value =
+  let (base, pending) = tree_version tree extend_journal in queued_map base (log_page (journal_entry (write_binding key value) pending))
+
+fn bbtree_erase : BBTree(K, V) -> K -> BBTree(K, V) given Ord(K)
+bbtree_erase tree key =
+  let (base, pending) = tree_version tree extend_journal in queued_map base (log_page (journal_entry (erase_binding key) pending))
+
+fn bbtree_get : BBTree(K, V) -> K -> Maybe(V) given Ord(K)
+bbtree_get tree =
+  match bbtree_resident tree with
+    resident_root _ page -> page_get page
+  end
+
+fn bbtree_len : BBTree(K, V) -> Uint64
+bbtree_len tree = match bbtree_resident tree with
+  resident_root count _ -> count
+end
+
+fn bbtree_range : BBTree(K, V) -> KeyBound(K) -> KeyBound(K) -> BBTreeIter(K, V) given Ord(K)
+bbtree_range tree lo hi = match bbtree_resident tree with
+  resident_root count page ->
+    if valid_bounds lo hi then page_range page lo hi
+    else if Uint64.eq count 0u64 then empty_cursor
+    else absurd (cli_panic 1i64 "invalid BBTree range bounds")
+end
+
+fn bbtree_insert : BBTree(K, V) -> K -> V -> Maybe(V) * BBTree(K, V) given Ord(K)
+bbtree_insert tree key value =
+  let (prior, root) = resident_put (bbtree_resident tree) key value in
+  (prior, resident_map root)
+
+fn bbtree_remove : BBTree(K, V) -> K -> Maybe(V) * BBTree(K, V) given Ord(K)
+bbtree_remove tree key =
+  let (prior, root) = resident_remove (bbtree_resident tree) key in
+  (prior, resident_map root)
+
+fn equivalent_key : K -> K -> Bool given Ord(K)
+equivalent_key a b = Bool.and (le a b) (le b a)
+
+fn bbtree_seek : BBTree(K, V) -> KeyBound(K) -> Maybe(K * V) given Ord(K)
+bbtree_seek tree lower = match bbtree_next (bbtree_range tree lower unbounded_key) with
+  nothing -> nothing
+  just (pair, _) -> just pair
+end
+
+fn bbtree_pop_first : BBTree(K, V) -> Maybe(K * V) * BBTree(K, V) given Ord(K)
+bbtree_pop_first tree =
+  match bbtree_seek tree unbounded_key with
+    nothing -> (nothing, tree)
+    just (k, v) -> (just (k, v), bbtree_erase tree k)
+  end
+
+fn bbtree_bump_count : BBTree(K, Uint64) -> K -> BBTree(K, Uint64) given Ord(K)
+bbtree_bump_count tree key =
+  match bbtree_get tree key with
+    nothing -> bbtree_put tree key 1u64
+    just v -> bbtree_put tree key (Uint64.add v 1u64)
+  end
+
+-- Rust's sorted bulk constructor keeps the final key representative as well
+-- as the final value of an equal run. Ordinary insert retains the first key.
+fn bulk_runs : List(K * V) -> BBTree(K, V) -> BBTree(K, V) given Ord(K)
+bulk_runs nil tree = tree
+bulk_runs (cons (k, v) rest) tree =
+  match rest with
+    nil -> bbtree_put tree k v
+    cons (next, _) _ -> bulk_runs rest (if equivalent_key k next then tree else bbtree_put tree k v)
+  end
+
+fn bbtree_from_sorted_entries : List(K * V) -> BBTree(K, V) given Ord(K)
+bbtree_from_sorted_entries entries = bulk_runs entries bbtree_new
+
+fn bbtree_iter : BBTree(K, V) -> BBTreeIter(K, V) given Ord(K)
+bbtree_iter tree = bbtree_range tree unbounded_key unbounded_key
+
+proc bbtree_checksum_range : BBTree(Uint64, Uint64) -> Uint64 -> Uint64 -> Uint64
+bbtree_checksum_range tree start count =
+  if Uint64.eq count 0u64 then 0u64 else
+  let mut cursor = bbtree_lower_bound tree start in
+  let mut remaining = count in
+  let mut total = 0u64 in
+  while done : Uint64 in true begin
+    if Uint64.eq remaining 0u64 then break[done] total else
+    match bbtree_next cursor with
+      nothing -> break[done] total
+      just ((k, v), rest) -> {
+        total := Uint64.add total (Uint64.bit_xor k v);
+        cursor := rest;
+        remaining := Uint64.sub remaining 1u64;
+        ()
+      }
+    end
+  end
+
+fn bbtree_checksum_all : BBTree(Uint64, Uint64) -> Uint64
+bbtree_checksum_all tree = checksum_all_from (bbtree_iter tree) 0u64
+
+fn bbtree_is_empty : BBTree(K, V) -> Bool given Ord(K)
+bbtree_is_empty tree = Uint64.eq (bbtree_len tree) 0u64
+
+fn bbtree_contains_key : BBTree(K, V) -> K -> Bool given Ord(K)
+bbtree_contains_key tree k = match bbtree_get tree k with
+  nothing -> false
+  just _ -> true
+end
+
+fn bbtree_lower_bound : BBTree(K, V) -> K -> BBTreeIter(K, V) given Ord(K)
+bbtree_lower_bound tree k = bbtree_range tree (included_key k) unbounded_key
+
+fn bbtree_upper_bound : BBTree(K, V) -> K -> BBTreeIter(K, V) given Ord(K)
+bbtree_upper_bound tree k = bbtree_range tree (excluded_key k) unbounded_key

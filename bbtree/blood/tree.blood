@@ -1,0 +1,355 @@
+namespace btreebench
+
+// Scalar u64/u64 port of bbtree 0.2.2 unsync tree. The default Auto
+// layout's observed capacities are 55 non-head keys in a leaf, 49 in
+// an internal page; both minimums are 6. Each internal separator's
+// entry resides in the right child's leftmost leaf head. Arena indices
+// replace raw page pointers, and scalar search replaces vector key tags.
+priv const LEAF_CAP: u64 = 55u64
+priv const INNER_CAP: u64 = 49u64
+priv const MIN_KEYS: u64 = 6u64
+priv const NO_PAGE: u64 = 0xffff_ffff_ffff_ffffu64
+
+priv struct LeafPage {
+    len: u64,
+    head: bool,
+    keys: [u64; 56],
+    values: [u64; 56],
+}
+priv struct InnerPage {
+    len: u64,
+    keys: [u64; 49],
+    children: [u64; 50],
+}
+priv struct ParentEdge {
+    node: u64,
+    edge: u64,
+}
+priv struct BBTree {
+    leaves: buf<LeafPage>,
+    inners: buf<InnerPage>,
+    root: u64,
+    rightmost: u64,
+    length: u64,
+}
+
+@inline(always)
+priv fn leaf_ref(slot: u64) -> u64 { slot * 2u64 }
+@inline(always)
+priv fn inner_ref(slot: u64) -> u64 { slot * 2u64 + 1u64 }
+@inline(always)
+priv fn is_leaf(node: u64) -> bool { node % 2u64 == 0u64 }
+@inline(always)
+priv fn page_slot(node: u64) -> u64 { node / 2u64 }
+
+priv fn empty_leaf(head: bool) -> LeafPage {
+    LeafPage { len: 0u64, head: head, keys: [0u64;56], values: [0u64;56] }
+}
+priv fn empty_inner() -> InnerPage {
+    InnerPage { len: 0u64, keys: [0u64;49], children: [0u64;50] }
+}
+priv fn bbtree_new() -> BBTree {
+    BBTree { leaves: std.buf.new<LeafPage>(), inners: std.buf.new<InnerPage>(), root: NO_PAGE, rightmost: NO_PAGE, length: 0u64 }
+}
+priv fn bbtree_len(m: BBTree) -> u64 { m.length }
+priv fn new_leaf(mut m: BBTree, head: bool) -> u64 {
+    let slot=m.leaves.len()
+    m.leaves.push(empty_leaf(head))
+    leaf_ref(slot)
+}
+priv fn new_inner(mut m: BBTree) -> u64 {
+    let slot=m.inners.len()
+    m.inners.push(empty_inner())
+    inner_ref(slot)
+}
+@inline(always)
+priv fn header_count(p: LeafPage) -> u64 { if p.head { 1u64 } else { 0u64 } }
+@inline(always)
+priv fn leaf_full(p: LeafPage) -> bool { p.len == LEAF_CAP + header_count(p) }
+
+// Internal separators belong to the right subtree, unlike an ordinary
+// B-tree. upper_bound selects that subtree for exact separator equality.
+priv fn inner_edge(p: InnerPage, key: u64) -> u64 {
+    let lo=0u64
+    let hi=p.len
+    while lo<hi {
+        let mid=lo+(hi-lo)/2u64
+        if p.keys[mid]<=key { lo=mid+1u64 } else { hi=mid }
+    }
+    lo
+}
+priv fn leaf_edge(p: LeafPage,key: u64) -> u64 {
+    let lo=0u64
+    let hi=p.len
+    while lo<hi {
+        let mid=lo+(hi-lo)/2u64
+        if p.keys[mid]<key { lo=mid+1u64 } else { hi=mid }
+    }
+    lo
+}
+@inline(always)
+priv fn locate(m: BBTree,key: u64) -> u64 {
+    let node=m.root
+    while !is_leaf(node) {
+        let slot=page_slot(node)
+        let edge=inner_edge(m.inners[slot],key)
+        node=m.inners[slot].children[edge]
+    }
+    node
+}
+priv fn bbtree_get_view(m: BBTree,key: u64) -> Option<u64> {
+    if m.root==NO_PAGE { return .None }
+    let slot=page_slot(locate(m,key))
+    let i=leaf_edge(m.leaves[slot],key)
+    if i<m.leaves[slot].len && m.leaves[slot].keys[i]==key { .Some(m.leaves[slot].values[i]) } else { .None }
+}
+
+// Same InsertionSide::of_split law as upstream tree/node/mod.rs:
+// biased for either arriving edge; interior insertions split evenly.
+@inline(always)
+priv fn split_index(capacity: u64,edge: u64) -> u64 {
+    let arriving=2u64*MIN_KEYS
+    if edge==0u64 { arriving-1u64 }
+    else if edge==capacity { capacity-arriving }
+    else { capacity/2u64 }
+}
+priv fn leaf_insert_fit(mut m: BBTree,node: u64,edge: u64,key: u64,value: u64) {
+    let s=page_slot(node)
+    let i=m.leaves[s].len
+    while i>edge {
+        m.leaves[s].keys[i]=m.leaves[s].keys[i-1u64]
+        m.leaves[s].values[i]=m.leaves[s].values[i-1u64]
+        i-=1u64
+    }
+    m.leaves[s].keys[edge]=key
+    m.leaves[s].values[edge]=value
+    m.leaves[s].len+=1u64
+}
+priv fn inner_insert_fit(mut m: BBTree,node: u64,edge: u64,key: u64,right: u64) {
+    let s=page_slot(node)
+    let i=m.inners[s].len
+    while i>edge {
+        m.inners[s].keys[i]=m.inners[s].keys[i-1u64]
+        m.inners[s].children[i+1u64]=m.inners[s].children[i]
+        i-=1u64
+    }
+    m.inners[s].keys[edge]=key
+    m.inners[s].children[edge+1u64]=right
+    m.inners[s].len+=1u64
+}
+priv fn split_leaf(mut m: BBTree,node: u64,edge: u64,key: u64,value: u64) -> (u64,u64) {
+    let s=page_slot(node)
+    let head=header_count(m.leaves[s])
+    let separator_index=head+split_index(LEAF_CAP,edge-head)
+    let separator=m.leaves[s].keys[separator_index]
+    let right=new_leaf(mut m,true)
+    let r=page_slot(right)
+    let len=m.leaves[s].len
+    let right_len=len-separator_index
+    for i in 0u64..right_len {
+        m.leaves[r].keys[i]=m.leaves[s].keys[separator_index+i]
+        m.leaves[r].values[i]=m.leaves[s].values[separator_index+i]
+    }
+    m.leaves[r].len=right_len
+    m.leaves[s].len=separator_index
+    if edge<=separator_index { leaf_insert_fit(mut m,node,edge,key,value) }
+    else { leaf_insert_fit(mut m,right,edge-separator_index,key,value) }
+    (separator,right)
+}
+priv fn split_inner(mut m: BBTree,node: u64,edge: u64,key: u64,child: u64) -> (u64,u64) {
+    let s=page_slot(node)
+    let at=split_index(INNER_CAP,edge)
+    let middle=m.inners[s].keys[at]
+    let right=new_inner(mut m)
+    let r=page_slot(right)
+    let count=INNER_CAP-at-1u64
+    for i in 0u64..count { m.inners[r].keys[i]=m.inners[s].keys[i+at+1u64] }
+    for i in 0u64..(count+1u64) { m.inners[r].children[i]=m.inners[s].children[i+at+1u64] }
+    m.inners[r].len=count
+    m.inners[s].len=at
+    if edge<=at { inner_insert_fit(mut m,node,edge,key,child) }
+    else { inner_insert_fit(mut m,right,edge-at-1u64,key,child) }
+    (middle,right)
+}
+priv fn split_insert(mut m: BBTree,key: u64,value: u64) {
+    // Only a full leaf acquires a parent stack, as in insert_with_stack.
+    let ancestors=Vec.new<ParentEdge>()
+    let node=m.root
+    while !is_leaf(node) {
+        let s=page_slot(node)
+        let edge=inner_edge(m.inners[s],key)
+        ancestors.push(ParentEdge {node:node,edge:edge})
+        node=m.inners[s].children[edge]
+    }
+    let slot=page_slot(node)
+    let edge=leaf_edge(m.leaves[slot],key)
+    let last=node==m.rightmost
+    let (separator,right)=split_leaf(mut m,node,edge,key,value)
+    if last { m.rightmost=right }
+    let left=node
+    let depth=ancestors.len()
+    while depth>0u64 {
+        depth-=1u64
+        let parent=ancestors[depth]
+        if m.inners[page_slot(parent.node)].len<INNER_CAP {
+            inner_insert_fit(mut m,parent.node,parent.edge,separator,right)
+            return
+        }
+        let (next_key,next_right)=split_inner(mut m,parent.node,parent.edge,separator,right)
+        separator=next_key
+        right=next_right
+        left=parent.node
+    }
+    let root=new_inner(mut m)
+    let slot=page_slot(root)
+    m.inners[slot].children[0]=left
+    inner_insert_fit(mut m,root,0u64,separator,right)
+    m.root=root
+}
+priv fn bbtree_insert(mut m: BBTree,key: u64,value: u64) {
+    if m.root==NO_PAGE {
+        m.root=new_leaf(mut m,false)
+        m.rightmost=m.root
+    }
+    let r=page_slot(m.rightmost)
+    // Exact monotone append fast path: actual last key and actual room.
+    let n=m.leaves[r].len
+    if n>0u64 && key>m.leaves[r].keys[n-1u64] && !leaf_full(m.leaves[r]) {
+        leaf_insert_fit(mut m,m.rightmost,n,key,value)
+        m.length+=1u64
+        return
+    }
+    let node=locate(m,key)
+    let s=page_slot(node)
+    let i=leaf_edge(m.leaves[s],key)
+    if i<m.leaves[s].len && m.leaves[s].keys[i]==key {
+        m.leaves[s].values[i]=value
+        return
+    }
+    if !leaf_full(m.leaves[s]) { leaf_insert_fit(mut m,node,i,key,value) }
+    else { split_insert(mut m,key,value) }
+    m.length+=1u64
+}
+priv fn bbtree_for_each(m: BBTree,f: |u64,u64| -> ()) {
+    if m.root==NO_PAGE { return }
+    // Same ordered depth-first walk, consuming a full leaf run at once.
+    let pending=std.buf.new<ParentEdge>()
+    let node=m.root
+    while true {
+        while !is_leaf(node) {
+            pending.push(ParentEdge {node:node,edge:0u64})
+            node=m.inners[page_slot(node)].children[0u64]
+        }
+        let slot=page_slot(node)
+        for i in 0u64..m.leaves[slot].len { f(m.leaves[slot].keys[i],m.leaves[slot].values[i]) }
+        let found=false
+        while pending.len()>0u64 {
+            let top=pending.len()-1u64
+            let parent=pending[top]
+            let s=page_slot(parent.node)
+            let next=parent.edge+1u64
+            if next<=m.inners[s].len {
+                pending[top]=ParentEdge {node:parent.node,edge:next}
+                node=m.inners[s].children[next]
+                found=true
+                break
+            }
+            let _=pending.pop()
+        }
+        if !found { return }
+    }
+}
+
+// from_sorted_in / TreeBuilder: retain the final entry of each adjacent
+// equal-key run, fill the leaves at full occupancy, then create internal
+// levels from full child runs. The last sibling borrows up to min+1,
+// the right-border repair in tree/cut.rs::stock_border_child.
+priv struct BuiltChild {
+    node: u64,
+    first: u64,
+}
+priv fn build_leaf_runs(mut tree: BBTree, entries: Vec<(u64,u64)>) -> Option<buf<BuiltChild>> {
+    let level=std.buf.new<BuiltChild>()
+    let next=0u64
+    while next<entries.len() {
+        let node=new_leaf(mut tree,next!=0u64)
+        let s=page_slot(node)
+        let head=header_count(tree.leaves[s])
+        let limit=LEAF_CAP+head
+        let count=0u64
+        while next<entries.len() && count<limit {
+            let (key,value)=entries[next]
+            let current=value
+            next+=1u64
+            while next<entries.len() {
+                let (later,later_value)=entries[next]
+                if later<key { return .None }
+                if later!=key { break }
+                current=later_value
+                next+=1u64
+            }
+            tree.leaves[s].keys[count]=key
+            tree.leaves[s].values[count]=current
+            count+=1u64
+        }
+        tree.leaves[s].len=count
+        tree.length+=count
+        level.push(BuiltChild {node:node,first:tree.leaves[s].keys[0]})
+    }
+    if level.len()>1u64 {
+        let r=page_slot(level[level.len()-1u64].node)
+        let l=page_slot(level[level.len()-2u64].node)
+        let target=MIN_KEYS+2u64 // head plus min+1 ordinary keys
+        if tree.leaves[r].len<target {
+            let count=tree.leaves[r].len
+            let need=target-count
+            let i=count
+            while i>0u64 {
+                i-=1u64
+                tree.leaves[r].keys[i+need]=tree.leaves[r].keys[i]
+                tree.leaves[r].values[i+need]=tree.leaves[r].values[i]
+            }
+            let split=tree.leaves[l].len-need
+            for j in 0u64..need {
+                tree.leaves[r].keys[j]=tree.leaves[l].keys[split+j]
+                tree.leaves[r].values[j]=tree.leaves[l].values[split+j]
+            }
+            tree.leaves[l].len=split
+            tree.leaves[r].len=target
+            level[level.len()-1u64]=BuiltChild {node:level[level.len()-1u64].node,first:tree.leaves[r].keys[0]}
+        }
+    }
+    .Some(level)
+}
+priv fn build_inners(mut tree: BBTree, children: buf<BuiltChild>) -> buf<BuiltChild> {
+    let next=0u64
+    let level=std.buf.new<BuiltChild>()
+    let cap=INNER_CAP+1u64
+    let min=MIN_KEYS+2u64
+    while next<children.len() {
+        let remaining=children.len()-next
+        let count=if remaining<=cap {remaining} else if remaining<cap+min {remaining-min} else {cap}
+        let node=new_inner(mut tree)
+        let slot=page_slot(node)
+        tree.inners[slot].children[0]=children[next].node
+        for i in 1u64..count {
+            tree.inners[slot].keys[i-1u64]=children[next+i].first
+            tree.inners[slot].children[i]=children[next+i].node
+        }
+        tree.inners[slot].len=count-1u64
+        level.push(BuiltChild {node:node,first:children[next].first})
+        next+=count
+    }
+    level
+}
+priv fn bbtree_bulk(entries: Vec<(u64,u64)>) -> Option<BBTree> {
+    let tree=bbtree_new()
+    let .Some(level)=build_leaf_runs(mut tree,entries) else {return .None}
+    if level.len()==0u64 { return .Some(tree) }
+    tree.rightmost=level[level.len()-1u64].node
+    while level.len()>1u64 {
+        level=build_inners(mut tree,level)
+    }
+    tree.root=level[0].node
+    .Some(tree)
+}

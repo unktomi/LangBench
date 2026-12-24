@@ -1,0 +1,22 @@
+import Observation
+
+data Update where
+  put_entry : Uint64 -> Uint64 -> Update
+  remove_entry : Uint64 -> Update
+end
+
+fn update_tree : BBTree(Uint64, Uint64) -> Update -> BBTree(Uint64, Uint64)
+update_tree tree (put_entry key value) = bbtree_put tree key value
+update_tree tree (remove_entry key) = bbtree_erase tree key
+
+-- Observe both versions at every runtime update. Keeping the previous root
+-- checks that updating a contribution cannot mutate an older tree version.
+fn observe_updates : List(Update) -> BBTree(Uint64, Uint64) -> Uint64 -> Uint64
+observe_updates nil tree answer = Uint64.add answer (bbtree_checksum_all tree)
+observe_updates (cons change rest) tree answer =
+  let next = update_tree tree change in
+  observe_updates rest next
+    (Uint64.add answer (Uint64.add (bbtree_checksum_all tree) (bbtree_checksum_all next)))
+
+fn observed_updates : List(Update) -> Uint64
+observed_updates changes = the Uint64 in observe_updates changes bbtree_new 0u64

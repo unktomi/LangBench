@@ -1,0 +1,11 @@
+import BBTree
+import BBTreeWorkload
+
+fn bindings_map : List(Binding) -> BBTree(Uint64, Uint64)
+bindings_map nil = bbtree_new
+bindings_map (cons (binding key value) rest) =
+  bbtree_insert_with (\new old -> old) (key, value) (bindings_map rest)
+
+fn inserted_entries : List(Binding) -> Uint64 * Uint64
+inserted_entries entries = the (Uint64 * Uint64) in
+  (bbtree_len (bindings_map entries), 0u64)

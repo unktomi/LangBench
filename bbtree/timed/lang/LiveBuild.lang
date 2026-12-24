@@ -1,0 +1,18 @@
+import Lang.Prelude
+import Lang.Prelude.Instances
+import Lang.Cli.Clock
+import UpstreamBatch
+import BBTree
+
+-- Separate full-live-map comparison. The prepared runtime keys/values
+-- are inserted by the unchanged upstream source operation. The
+-- materialized observable support is still live when timing stops;
+-- a separately supplied runtime query stream observes every entry
+-- outside the timed region. Original UpstreamTimed is untouched.
+proc timed_live_word_insert : List(Uint64 * Uint64) -> List(Uint64) -> Uint64 * (Uint64 * Uint64)
+timed_live_word_insert entries observations =
+  let before = monotonic_clock_now_native () in
+  let tree = the BBTree(Uint64, Uint64) in build_batch entries in
+  let after = monotonic_clock_now_native () in
+  let observed = lookup_batch tree observations in
+  (Uint64.sub after before, observed)

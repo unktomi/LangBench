@@ -1,0 +1,36 @@
+import Lang.Prelude
+import Lang.Data.List.Core
+import Lang.Data.Maybe
+
+-- An input record holds one chronological write from bindings.bin.
+data Binding where
+  binding : Uint64 -> Uint64 -> Binding
+end
+
+-- BBTree's u64 single-map lookup observation counts hits and sums their values.
+fn lookup_answer : Maybe(Uint64) -> Uint64 * Uint64
+lookup_answer nothing = (0u64, 0u64)
+lookup_answer (just value) = (1u64, value)
+
+fn observe_probes : (Uint64 -> Uint64 * Uint64) -> List(Uint64) -> Uint64 -> Uint64 -> Uint64 * Uint64
+observe_probes lookup nil count total = (count, total)
+observe_probes lookup (cons key rest) count total =
+  let (hit, value) = lookup key in
+  observe_probes lookup rest (Uint64.add count hit) (Uint64.add total value)
+
+-- Entries and probes are acquired independently. The supplied lookup is
+-- first available when the timed observation runs.
+fn resident_batch : List(Uint64) -> ((Uint64 -> Uint64 * Uint64) -> Uint64 * Uint64)
+resident_batch probes = the ((Uint64 -> Uint64 * Uint64) -> Uint64 * Uint64) in
+  \lookup -> observe_probes lookup probes 0u64 0u64
+
+fn repeat_action_from : (Unit -> Uint64 * Uint64) -> Uint64 -> Uint64 -> Uint64 -> Uint64 * Uint64
+repeat_action_from action remaining count total =
+  if Uint64.eq remaining 0u64 then (count, total) else
+    let (next_count, next_total) = action () in
+    repeat_action_from action (Uint64.sub remaining 1u64)
+      (Uint64.add count next_count) (Uint64.add total next_total)
+
+fn repeat_action : (Unit -> Uint64 * Uint64) -> Uint64 -> Uint64 * Uint64
+repeat_action action iterations = the (Uint64 * Uint64) in
+  repeat_action_from action iterations 0u64 0u64
